@@ -47,7 +47,7 @@ try {
       if (args[0] === 'kill-pane') return '';
       const format = args[args.indexOf('-F') + 1];
       if (format.includes('@pi_subagent_parent') && format.includes('pane_pid')) {
-        return paneRows.map(p => `${p.id}|${p.parent}|${p.pid}|0`).join('\n');
+        return paneRows.map(p => `${p.id}|${p.parent}|${p.pid}|0|owner|77`).join('\n');
       }
       if (format.includes('@pi_subagent_parent')) return paneRows.map(p => `${p.id}|${p.parent}`).join('\n');
       return paneRows.map(p => `${p.id}|${p.pid}|0`).join('\n');
