@@ -502,6 +502,8 @@ interface OwnedPane extends SurfaceOwnership {
 
 const OWNERSHIP_FORMAT = "#{pane_id}|#{@pi_subagent_parent}|#{pane_pid}|#{pane_dead}|#{@pi_subagent_owner}|#{pid}";
 
+const ownershipArgs = ["list-panes", "-a", "-F", OWNERSHIP_FORMAT];
+
 function parseOwnedPanes(raw: string): OwnedPane[] {
   const rows = raw.trim().split("\n").filter(Boolean).map(line => {
     const [id, parent, panePid, dead, owner, serverPid] = line.split("|");
@@ -520,7 +522,7 @@ function sameSurface(pane: OwnedPane, ownership: SurfaceOwnership): boolean {
 
 /** Strict launch-time read; unlike surfaceExists, failure is never absence. */
 export function captureSurfaceOwnership(surface: string): SurfaceOwnership {
-  const pane = parseOwnedPanes(runTmux(["list-panes", "-a", "-F", OWNERSHIP_FORMAT])).find(row => row.id === surface);
+  const pane = parseOwnedPanes(runTmux(ownershipArgs)).find(row => row.id === surface);
   if (!pane || !/^[A-Za-z0-9_-]+$/.test(pane.owner) || pane.panePid <= 0) throw new Error("The subagent pane has no verifiable ownership identity");
   return { owner: pane.owner, panePid: pane.panePid, serverPid: pane.serverPid };
 }
@@ -541,7 +543,7 @@ function observeOwnedPanes(surface: string, ownership: SurfaceOwnership, panes: 
 /** Read-only, one-shot observation. An unavailable server is explicitly unknown. */
 export function inspectOwnedSurface(surface: string, ownership: SurfaceOwnership): OwnedSurfaceObservation {
   try {
-    return observeOwnedPanes(surface, ownership, parseOwnedPanes(runTmux(["list-panes", "-a", "-F", OWNERSHIP_FORMAT])));
+    return observeOwnedPanes(surface, ownership, parseOwnedPanes(runTmux(ownershipArgs)));
   } catch {
     return { state: "unknown", observedAt: Date.now(), reason: "Cannot obtain a valid tmux ownership snapshot" };
   }
@@ -618,8 +620,6 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
   return stdout;
 }
 
-/** One snapshot supplies pane ancestry and live process roots. */
-const CLOSE_FORMAT = "#{pane_id}|#{@pi_subagent_parent}|#{pane_pid}|#{pane_dead}";
 const PS_ARGS = ["-axo", "pid=,ppid=,args="];
 
 function childrenByParent<T>(rows: T[], parent: (row: T) => string | number): Map<string | number, T[]> {
@@ -643,15 +643,16 @@ function descendants<T extends string | number>(roots: T[], children: (id: T) =>
   return order;
 }
 
-function surfaceTreePanes(root: string, snapshot: string, processSnapshot: string): string[] {
-  const panes = snapshot.trim().split("\n").filter(Boolean).map(line => {
-    const [id, parent, pid, dead] = line.split("|");
-    return { id, parent, pid: Number(pid), dead: dead === "1" };
-  });
-  const paneChildren = childrenByParent(panes, pane => pane.parent);
-  const order = descendants([root], id => paneChildren.get(id)?.map(pane => pane.id) ?? []);
-  const owned = new Set(order);
-  const roots = panes.filter(pane => owned.has(pane.id) && !pane.dead && pane.pid > 0).map(pane => pane.pid);
+/** Parent-first order, including delegated panes whose root has already exited. */
+function surfaceTree(root: string, panes: OwnedPane[]): OwnedPane[] {
+  const byId = new Map(panes.map(pane => [pane.id, pane]));
+  const children = childrenByParent(panes, pane => pane.parent);
+  const ids = descendants([root], id => children.get(id)?.map(pane => pane.id) ?? []);
+  return ids.flatMap(id => byId.get(id) ?? []);
+}
+
+function stopDetachedTools(panes: OwnedPane[], processSnapshot: string): void {
+  const roots = panes.filter(pane => !pane.dead && pane.panePid > 0).map(pane => pane.panePid);
   const processes = new Map<number, { pid: number; parent: number; command: string }>();
   for (const line of processSnapshot.split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
@@ -669,35 +670,36 @@ function surfaceTreePanes(root: string, snapshot: string, processSnapshot: strin
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }
   }
-  return order.reverse();
 }
 
 /** Close only this pane and its delegated descendants, including overflow windows. */
 export function closeSurfaceTree(root: string): void {
-  const snapshot = runTmux(["list-panes", "-a", "-F", CLOSE_FORMAT], true);
-  const processes = execFileSync("ps", PS_ARGS, { encoding: "utf8" });
-  for (const pane of surfaceTreePanes(root, snapshot, processes)) closeSurface(pane);
+  const snapshot = runTmux(ownershipArgs, true);
+  if (!snapshot) return;
+  const tree = surfaceTree(root, parseOwnedPanes(snapshot));
+  if (!tree.length) return;
+  stopDetachedTools(tree, execFileSync("ps", PS_ARGS, { encoding: "utf8" }));
+  for (const pane of tree.reverse()) closeSurface(pane.id);
 }
 
 /** Async counterpart for callers that can yield while tmux and ps run. */
 export async function closeSurfaceTreeAsync(root: string, expected?: SurfaceOwnership): Promise<void> {
-  const panes = parseOwnedPanes(await runTmuxAsync(["list-panes", "-a", "-F", OWNERSHIP_FORMAT]));
-  const rootPane = panes.find(pane => pane.id === root);
-  if (expected && rootPane && !sameSurface(rootPane, expected)) return;
-  if (expected && panes.some(pane => pane.serverPid !== expected.serverPid)) return;
-  const children = childrenByParent(panes, pane => pane.parent);
-  const order = descendants([root], id => children.get(id)?.map(pane => pane.id) ?? []);
-  const selected = panes.filter(pane => order.includes(pane.id));
-  // Process roots come from the immutable pane snapshot, never a replacement's
-  // new PID read after an await. Detached-tool cleanup keeps its existing scope.
+  const panes = parseOwnedPanes(await runTmuxAsync(ownershipArgs));
+  if (expected && observeOwnedPanes(root, expected, panes).state === "stale") return;
+  const tree = surfaceTree(root, panes);
+  if (!tree.length) return;
+
+  // A pane can respawn or exit while ps runs. Never target a replacement's processes.
   const processes = (await execFileAsync("ps", PS_ARGS, { encoding: "utf8" })).stdout;
-  const current = parseOwnedPanes(runTmux(["list-panes", "-a", "-F", OWNERSHIP_FORMAT]));
-  const stillOwned = selected.filter(pane => current.some(live => live.id === pane.id && sameSurface(live, pane)));
-  const snapshot = stillOwned.map(pane => `${pane.id}|${pane.parent}|${pane.panePid}|${Number(pane.dead)}`).join("\n");
-  surfaceTreePanes(root, snapshot, processes);
-  for (const paneId of [...order].reverse()) {
-    const pane = selected.find(row => row.id === paneId);
-    if (!pane) continue;
+  const current = parseOwnedPanes(await runTmuxAsync(ownershipArgs));
+  const byId = new Map(current.map(pane => [pane.id, pane]));
+  const stillOwned = tree.flatMap(pane => {
+    const live = byId.get(pane.id);
+    return live && sameSurface(live, pane) && live.parent === pane.parent ? [live] : [];
+  });
+  stopDetachedTools(stillOwned, processes);
+  for (const pane of stillOwned.reverse()) {
+    const paneId = pane.id;
     const live = parsePaneWindow(await runTmuxAsync(paneWindowArgs(paneId), true));
     const remembered = surfaceWindows.get(paneId);
     const windowPanes = !live && remembered
@@ -722,6 +724,7 @@ function surfaceCloseCommand(
 ): string[] {
   const remembered = surfaceWindows.get(surface);
   surfaceWindows.delete(surface);
+  surfaceIdentities.delete(surface);
   const window = live?.window ?? remembered?.window;
   if (!window) return ["kill-pane", "-t", surface];
   const tree = live?.panes.find(pane => pane.id === surface)?.tree || remembered?.tree;

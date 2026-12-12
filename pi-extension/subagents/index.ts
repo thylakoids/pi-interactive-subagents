@@ -817,11 +817,11 @@ const runningSubagents = new Map<string, RunningSubagent>();
 function trackRunningSubagent(running: RunningSubagent, artifactDir: string): void {
   running.artifactDir = artifactDir;
   // Capture the pane incarnation so interrupt cannot target a reused pane.
-  const anchored = running.surfaceOwnership ?? knownSurfaceOwnership(running.surface);
-  try {
-    const observed = captureSurfaceOwnership(running.surface);
-    running.surfaceOwnership = anchored ?? observed;
-  } catch { running.surfaceOwnership = anchored; }
+  running.surfaceOwnership ??= knownSurfaceOwnership(running.surface);
+  if (!running.surfaceOwnership) {
+    try { running.surfaceOwnership = captureSurfaceOwnership(running.surface); }
+    catch { /* No verified identity: cleanup can only observe disappearance. */ }
+  }
   registerName(artifactDir, running.name, {
     sessionFile: running.sessionFile, sessionId: getSessionId(running.sessionFile),
     execution: { id: running.id, backend: running.cli ?? "pi", startedAt: running.startTime,

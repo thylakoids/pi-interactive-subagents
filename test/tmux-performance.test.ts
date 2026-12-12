@@ -30,7 +30,7 @@ for (const asynchronous of [false, true]) {
         `204 201 sh -c echo ${guardian}`, '901 900 foreign-tool',
       ].join('\n');
       if (args[0] === 'list-panes' && args.includes('-a')) {
-        return [...panes].map(([id, p]) => `${id}|${p.parent}|${p.pid}|0`).join('\n');
+        return [...panes].map(([id, p]) => `${id}|${p.parent}|${p.pid}|0|owner|77`).join('\n');
       }
       if (args[0] === 'display-message') {
         const id = args[args.indexOf('-t') + 1];
@@ -39,12 +39,15 @@ for (const asynchronous of [false, true]) {
         return `W|${pane.window}\n` + [...panes].filter(([, p]) => p.window === pane.window)
           .map(([id, p]) => `P|${id}|${p.tree}`).join('\n');
       }
-      if (args[0] === 'kill-pane') {
-        const id = args[2];
+      if (args[0] === (asynchronous ? 'if-shell' : 'kill-pane')) {
+        const id = args[args.indexOf('-t') + 1];
+        const command = asynchronous ? args.at(-1)! : args.join(' ');
+        assert.ok(command.startsWith('kill-pane -t ' + id));
+        if (asynchronous) assert.ok(args[4].includes('#{pane_pid},' + panes.get(id)!.pid));
         closed.push(id);
         assert.notEqual(id, '%9');
         // @1 contains a foreign pane and must never receive select-layout.
-        if (panes.get(id)?.window === '@1') assert.ok(!args.includes('select-layout'));
+        if (panes.get(id)?.window === '@1') assert.ok(!command.includes('select-layout'));
         panes.delete(id);
         return '';
       }
@@ -55,7 +58,7 @@ for (const asynchronous of [false, true]) {
     assert.ok(killed.indexOf(202) < killed.indexOf(201), 'detached child dies before its parent');
     assert.deepEqual(closed, ['%4', '%3', '%2', '%1']);
     assert.deepEqual([...panes.keys()], ['%9']);
-    assert.equal(calls.filter(c => c.args[0] === 'list-panes' && c.args.includes('-a')).length, 1);
+    assert.equal(calls.filter(c => c.args[0] === 'list-panes' && c.args.includes('-a')).length, asynchronous ? 2 : 1);
     assert.equal(calls.filter(c => c.command === 'ps').length, 1);
     assert.ok(calls.every(c => c.async === asynchronous), 'async cleanup must never synchronously spawn a command');
   });
@@ -65,13 +68,29 @@ it('async cleanup observes a user pane added after its ancestry snapshot', async
   t.mock.method(process, 'kill', () => true);
   const { tmux, calls } = await tmuxFixture(t, ({ command, args }) => {
     if (command === 'ps') return '';
-    if (args[0] === 'list-panes') return '%1||100|0\n%2|%1|200|0';
+    if (args[0] === 'list-panes') return '%1||100|0|owner|77\n%2|%1|200|0|owner|77';
     if (args[0] === 'display-message') return 'W|@1\nP|%1|\nP|%2|%1\nP|%user|';
-    if (args[0] === 'kill-pane') return '';
+    if (args[0] === 'if-shell') return '';
     throw new Error('Unexpected command');
   });
   await tmux.closeSurfaceTreeAsync('%2');
-  assert.ok(calls.filter(c => c.args[0] === 'kill-pane').every(c => !c.args.includes('select-layout')));
+  assert.deepEqual(calls.filter(c => c.args[0] === 'if-shell').map(c => c.args.at(-1)), ['kill-pane -t %2']);
+});
+
+it('cleanup skips replaced panes and never signals processes of a newly dead pane', async t => {
+  const killed: number[] = [];
+  t.mock.method(process, 'kill', (pid: number) => { killed.push(pid); return true; });
+  let reads = 0;
+  const { tmux, calls } = await tmuxFixture(t, ({ command, args }) => {
+    if (command === 'ps') return '101 100 child\n201 200 child';
+    if (args[0] === 'list-panes') return reads++ === 0
+      ? '%1||100|0|owner|77\n%2|%1|200|0|owner|77'
+      : '%1||100|1|owner|77\n%2|%1|300|0|owner|77';
+    return '';
+  });
+  await tmux.closeSurfaceTreeAsync('%1', { owner: 'owner', panePid: 100, serverPid: 77 });
+  assert.deepEqual(killed, []);
+  assert.deepEqual(calls.filter(c => c.args[0] === 'if-shell').map(c => c.args[3]), ['%1']);
 });
 
 it('concurrent native exit polls share one async liveness query and never capture screens', async t => {
