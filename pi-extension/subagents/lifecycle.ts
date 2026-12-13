@@ -28,11 +28,12 @@ export interface InspectableRunningSubagent {
   activityFile?: string;
   startTime: number;
   interruptRequested?: boolean;
+  row?: { state: string; detail?: string };
 }
 
 /**
  * Reconcile the existing parent registry and launch-scoped activity evidence.
- * No pane query, transcript write, guardian creation, steering or resume occurs.
+ * No transcript write, guardian creation, steering or resume occurs.
  */
 export function inspectNamedSubagent(
   artifactDir: string,
@@ -97,8 +98,8 @@ export function inspectNamedSubagent(
     snapshot.state = execution.interrupt.settledAt !== undefined ? "interrupted" : "interrupt_requested";
     snapshot.stale = false;
     snapshot.reason = execution.interrupt.settledAt !== undefined
-      ? "The interrupted launch pane was closed; the session remains available for deliberate resume."
-      : "Interrupt requested; launch pane cleanup is pending.";
+      ? "The interrupted launch was closed; the session remains available for deliberate resume."
+      : "Interrupt requested; launch cleanup is pending.";
     if (execution.interrupt.reason) snapshot.reason += ` ${execution.interrupt.reason}`;
     return snapshot;
   }
@@ -118,7 +119,7 @@ export function inspectNamedSubagent(
     snapshot.evidenceAt = null;
     snapshot.state = "interrupt_requested";
     snapshot.stale = false;
-    snapshot.reason = "The owned launch has an interrupt request; pane cleanup is pending.";
+    snapshot.reason = "The owned launch has an interrupt request; cleanup is pending.";
     return snapshot;
   }
   if (execution?.finishedAt !== undefined) {
@@ -130,6 +131,15 @@ export function inspectNamedSubagent(
     return snapshot;
   }
 
+  if (running?.row) {
+    const { state, detail } = running.row;
+    snapshot.state = state === "starting" || state === "waiting" ? state : "running";
+    snapshot.source = "owned Pi RPC process";
+    snapshot.evidenceAt = now;
+    snapshot.stale = false;
+    snapshot.reason = detail || state;
+    return snapshot;
+  }
   if (snapshot.backend === "codex" || snapshot.backend === "claude") {
     snapshot.source = running ? "in-memory owned launch + name registry" : "name registry";
     snapshot.reason = "The native CLI launch identity is recorded, but its execution state is unknown: this backend has no supported Pi activity evidence and process liveness was not independently checked.";

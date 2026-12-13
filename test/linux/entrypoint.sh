@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
 # Container entry point: prove the platform, stage the repository, then run the
-# requested suite. Terminal and live suites run inside a tmux session this script
-# owns, because the lifecycle/surface tests need a real pane; unit and mutation
-# suites run directly, unchanged.
-#
-# Credentials: only what a caller explicitly mounted read-only at /run/pi-secret
-# is touched. It is copied into the container's own HOME and never written to the
-# evidence mounts.
+# requested suite with mock providers only.
 set -Eeuo pipefail
 
 log() { printf '[pi-linux] %s\n' "$*"; }
@@ -26,7 +20,7 @@ SUITE_LOG="$EVIDENCE/logs/suite.log"
 [[ -d /opt/pi-deps/node_modules ]] || die "workspace dependencies are missing from the image"
 [[ -d "$EVIDENCE" ]] || die "the evidence directory must be mounted at $EVIDENCE"
 
-for binary in bwrap python3 tmux ps git pi node rsync; do
+for binary in bwrap python3 ps git pi node rsync; do
   command -v "$binary" >/dev/null 2>&1 || die "missing required binary: $binary"
 done
 
@@ -101,35 +95,6 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 ' || die "the workflow read-only backend is not usable in this image. The container needs --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined: the last one only lifts Docker's masked /proc submounts so the nested bwrap can mount its own /proc; production runs are unaffected. See docs/workflow-testing.md"
-# -- credentials: only what the caller mounted, copied into HOME ------------
-mkdir -p "$HOME/.pi/agent"
-copied=""
-for file in auth.json models.json; do
-  if [[ -f "/run/pi-secret/$file" ]]; then
-    cp -f "/run/pi-secret/$file" "$HOME/.pi/agent/$file"
-    chmod 600 "$HOME/.pi/agent/$file"
-    copied="$copied $file"
-  fi
-done
-# Only the agent directory and the copied files are restricted. A recursive
-# chmod would walk into the sessions bind mount, whose files belong to the host
-# user and whose permissions are evidence, not ours to change.
-chmod 700 "$HOME/.pi" "$HOME/.pi/agent"
-if [ -n "$copied" ]; then
-  log "credentials: copied$copied from the read-only mount (nothing else: no sessions, settings, extensions or plugins)"
-else
-  log "credentials: /run/pi-secret has no auth.json or models.json; suites that call models will fail without provider auth"
-fi
-if [[ "${PI_NATIVE_CLI_LIVE:-0}" == 1 ]]; then
-  for binary in claude codex; do command -v "$binary" >/dev/null || die "native suite requires $binary in the image"; done
-  for file in claude.json claude/settings.json codex/auth.json; do
-    if [[ -f "/run/pi-secret/$file" ]]; then
-      mkdir -p "$(dirname "$HOME/.$file")"
-      cp "/run/pi-secret/$file" "$HOME/.$file"
-      chmod 600 "$HOME/.$file"
-    fi
-  done
-fi
 export PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 
 # -- evidence: everything the suites write away from HOME -------------------
@@ -143,49 +108,5 @@ fi
 : > "$SUITE_LOG"
 
 # -- run the suite ---------------------------------------------------------
-if [[ "$SUITE" == terminal || "$SUITE" == live ]]; then
-  # These suites assert on real panes, so the suite itself must run inside a tmux
-  # session this script owns. The exit sentinel is the only source of truth for
-  # the status; the deadline kills this script's own session, nobody else's.
-  session="pi-e2e-$$"
-  sentinel="$EVIDENCE/exit-$SUITE-$$"
-  wrapper=/tmp/pi-e2e-suite.sh
-  cat > "$wrapper" <<'WRAPPER'
-#!/usr/bin/env bash
-set -o pipefail
-cd /work || exit 90
-bash -c "$PI_LINUX_COMMAND" 2>&1 | tee "$PI_LINUX_SUITE_LOG"
-status=${PIPESTATUS[0]}
-printf '%s' "$status" > "$PI_LINUX_SENTINEL"
-exit "$status"
-WRAPPER
-  chmod 0755 "$wrapper"
-  log "tmux: starting the suite in owned session $session"
-  unset TMUX TMUX_PANE TMUX_SOCKET PI_SUBAGENT_TREE
-  tmux -f /dev/null new-session -d -s "$session" -x 160 -y 48 \
-    env PI_LINUX_COMMAND="$COMMAND" PI_LINUX_SUITE_LOG="$SUITE_LOG" PI_LINUX_SENTINEL="$sentinel" "$wrapper"
-  tail -n +1 -f "$SUITE_LOG" &
-  live_tail=$!
-  started=$(date +%s)
-  while [[ ! -f "$sentinel" ]]; do
-    if (( $(date +%s) - started > TIMEOUT )); then
-      tmux kill-session -t "$session" 2>/dev/null || true
-      kill "$live_tail" 2>/dev/null || true
-      printf '[pi-linux] ERROR: suite %s timed out after %ss\n' "$SUITE" "$TIMEOUT" >&2
-      exit 124
-    fi
-    sleep 1
-  done
-  sleep 1
-  kill "$live_tail" 2>/dev/null || true
-  wait "$live_tail" 2>/dev/null || true
-  tmux kill-session -t "$session" 2>/dev/null || true
-  status=$(cat "$sentinel" 2>/dev/null || echo 1)
-  rm -f "$sentinel"
-  log "tmux: suite exited with status $status"
-  exit "${status:-1}"
-fi
-
-# Unit and mutation suites need no pane: run them directly, semantics unchanged.
 bash -c "$COMMAND" 2>&1 | tee "$SUITE_LOG"
 exit "${PIPESTATUS[0]}"

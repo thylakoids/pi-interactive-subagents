@@ -22,7 +22,6 @@ import { createWorkflowSubagentService } from "../pi-extension/subagents/wiring.
 import {
   SubagentLaunchCancelledError,
   throwIfLaunchCancelled,
-  waitForShellReady,
 } from "../pi-extension/subagents/index.ts";
 import type {
   WorkflowSubagentCompletion,
@@ -97,7 +96,6 @@ function fakeService(options: { honourSignal?: boolean; gated?: string[] } = {})
   const service: WorkflowSubagentService = {
     isAvailable: () => ({ ok: true }),
     allowedAgents: () => ({ allowed: ["worker"], unknown: () => false }),
-    agentKind: () => "pi",
     sessionDefaults: () => ({}),
     takenNames: () => new Set(spawns.map((spawn) => spawn.name)),
     status: () => ({ kind: "active", detail: "work" }),
@@ -350,7 +348,6 @@ describe("subagent launch signal", () => {
       startWidgetRefresh: () => undefined,
       discoverAgents: () => [],
       isAgentAllowed: () => true,
-      agentKind: () => "pi" as const,
       sessionSnapshot: () => ({ sessionFile: "/tmp/p.jsonl", sessionId: "p", sessionDir: "/tmp" }),
       sessionDefaults: () => ({}),
       agentDir: () => "/tmp",
@@ -376,25 +373,8 @@ describe("subagent launch signal", () => {
     const controller = new AbortController();
     controller.abort();
     const started = Date.now();
-    await assert.rejects(waitForShellReady(300, controller.signal), SubagentLaunchCancelledError);
-    assert.ok(Date.now() - started < 500, "a cancelled launch must not wait out the shell delay");
     assert.throws(() => throwIfLaunchCancelled(controller.signal), SubagentLaunchCancelledError);
     assert.doesNotThrow(() => throwIfLaunchCancelled(undefined));
   });
 
-  it("stops waiting for the shell as soon as the launch is cancelled", async (t) => {
-    const controller = new AbortController();
-    const started = Date.now();
-    const waiting = waitForShellReady(1_000, controller.signal);
-    setTimeout(() => controller.abort(), 20);
-    await assert.rejects(waiting, SubagentLaunchCancelledError);
-    assert.ok(Date.now() - started < 1_000, "the wait must end with the cancel, not with the timer");
-  });
-
-  it("resolves the shell wait when nothing cancels it", async (t) => {
-    const controller = new AbortController();
-    await waitForShellReady(10, controller.signal);
-    await waitForShellReady(10, undefined);
-    assert.equal(controller.signal.aborted, false);
-  });
 });

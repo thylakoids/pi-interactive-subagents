@@ -1,6 +1,6 @@
 # pi workflow：用脚本编排交互式子代理
 
-Workflow 是一段 JavaScript 脚本，用确定的控制流（并发、分阶段、传递结果）编排多个子代理；脚本里每一次 `agent()` 都会启动一个真实的交互式子代理——独立 tmux 窗格里的一个 pi 会话，和手工 spawn 的子代理完全一样：能看、能发消息、能停。脚本本身跑在 QuickJS 沙箱里，`workflow` 工具立即返回 run id，run 在后台执行，结束时自动把结果送回主会话；过程中随时可以在主窗口打开 `/workflow` 面板观察和干预。
+Workflow 是一段 JavaScript 脚本，用确定的控制流（并发、分阶段、传递结果）编排多个子代理；脚本里每一次 `agent()` 都会启动一个真实的交互式子代理——独立的 Pi RPC 进程，和手工 spawn 的子代理完全一样：能看、能发消息、能停。脚本本身跑在 QuickJS 沙箱里，`workflow` 工具立即返回 run id，run 在后台执行，结束时自动把结果送回主会话；过程中随时可以在主窗口打开 `/workflow` 面板观察和干预。
 
 ## 什么时候用
 
@@ -40,9 +40,9 @@ workflow({ action: 'validate', script: '...脚本源码...' })                  
 
 `args` 必须是 JSON 可序列化的值，脚本里以 `args` 直接读到。
 
-`list` 和 `guide` 是只读动作：不需要 tmux、持久化会话或可用的子代理配置，不会启动模型调用。`list` 展示每个 workflow 的 description、`whenToUse`、phases 和路径；`guide <name>` 返回完整脚本，适合在 skill 或文件读取不可用时参考。
+`list` 和 `guide` 是只读动作：不需要持久化会话或可用的子代理配置，不会启动模型调用。`list` 展示每个 workflow 的 description、`whenToUse`、phases 和路径；`guide <name>` 返回完整脚本，适合在 skill 或文件读取不可用时参考。
 
-新写或编辑脚本后，先用 `validate`：它使用与执行完全相同的 QuickJS 编译器和前置代码，但不执行脚本、不创建 run、不调用 agent，也不需要 tmux 或模型配置。`node --check` 不能代替这个检查。编译错误显示文件、原始行列号及附近代码；实际 run 的错误指向其目录内的 `script.js`。缺失闭合括号等落在沙箱包装代码的错误会指向用户脚本末尾。纯编译不验证运行行为；复杂编排应再用显式、有界的 stub 分支测试数据流，确认后才启用真实 agent，避免在昂贵调用后才发现控制流错误。
+新写或编辑脚本后，先用 `validate`：它使用与执行完全相同的 QuickJS 编译器和前置代码，但不执行脚本、不创建 run、不调用 agent，也不需要模型配置。`node --check` 不能代替这个检查。编译错误显示文件、原始行列号及附近代码；实际 run 的错误指向其目录内的 `script.js`。缺失闭合括号等落在沙箱包装代码的错误会指向用户脚本末尾。纯编译不验证运行行为；复杂编排应再用显式、有界的 stub 分支测试数据流，确认后才启用真实 agent，避免在昂贵调用后才发现控制流错误。
 
 工具立即返回 run id（形如 `wf-1a2b3c4d5e6f`）和 run 目录位置；run 在后台执行，落定（完成/失败/中止）时主会话收到一条消息：状态、完成数、token 用量、`runId`、`script:` 路径，以及脚本 `return` 值的 JSON（超长截断到 4000 字符，完整值在 run 目录的 `output.json`）。中途不需要轮询。
 
@@ -50,13 +50,7 @@ workflow({ action: 'validate', script: '...脚本源码...' })                  
 
 ### 后端能力边界
 
-用户自行定义的 `cli: claude` 和 `cli: codex` agent 使用原生交互 CLI，只返回最终文本；并发、pipeline、重试、Skip 和 Abort 仍由 workflow 管理。它们不提供 Pi 的 `ask_question` 等待/回复协议、`structured_output`、只读验证或受控委派。不要把 CLI 自带的子代理当作 Pi 管理的子代理。
-
-CLI 调用的 `schema`、`readOnly: true` 和带 token budget 的运行会在启动前拒绝；CLI 定义中的 Pi `tools`、`skills`、`subagent_agents` 及额外 Pi extensions 也会拒绝，不会静默忽略。原生 CLI 使用自己的工具配置，并绕过权限确认；这不是 Pi 工具白名单或只读沙箱。没有完整 token/费用和工具活动/提问等待遥测，预算计算不支持 CLI。
-
-未指定模型或推理强度时，CLI 使用自身配置，不继承 Pi 会话的模型/强度。显式 `model` 必须是原生 CLI 接受的标识；`effort` 必须是后端支持的值（不能把 Pi 的 `off` 原样传入）。模型对具体强度的支持由原生 CLI 验证，不会自动降低强度或换模型。
-
-两种恢复不同：workflow `resume` 重放已完成结果，未完成调用以新 CLI 会话重试；`subagent_message` 则用原生会话 ID 续接旧对话。已完成 agent 的 Focus 不提交新 prompt，而是打开原会话供用户交互。Codex 在首次完成通知提供 thread ID 前，不能保证原会话可恢复；此时明确报错，不使用 `--last` 猜测。Pi 的 `session-mode: fork` 不适用于原生 CLI。
+工作流只运行 Pi RPC worker；旧版原生 CLI 定义不可启动。已完成的调用可查看历史。恢复整个 run 会重放已完成结果，未完成的调用以新的 worker 重试。
 
 纯 JavaScript（不是 TypeScript），作为 async 函数体执行——`await` 和 `return` 都可用。**第一句必须是纯字面量的 `meta`**：
 
@@ -97,7 +91,7 @@ meta 只能是字面量（单引号、无引号键、尾逗号都接受；不允
 
 默认每条命令 120 秒、最多 10 分钟，输出有上限；取消/超时会终止命令进程组，所属 Pi 退出（包括被强制结束）后，独立 watchdog 也会清理该组；Linux 另有 bubblewrap 的 parent-death 和 PID namespace 清理。需要生成仓库内构建产物或联网的测试会失败，应报告证据缺口或显式把输出配置到临时目录，而不是绕过限制。这不是敌对代码的通用安全容器，也不限制文件读取范围、CPU 或内存；macOS 中自行脱离进程组的恶意守护进程不在清理保证内。
 
-只读模式纳入缓存键：不会复用之前可写步骤的答案；Focus 和 subagent_message 恢复原会话时继续限制权限。外部 CLI agent 不支持此模式，会在启动前拒绝。Skip/Abort 在 shell 就绪等待期间会取消启动、关闭已创建的自有 pane，并释放逻辑并发槽；已越过发命令时刻的调用按运行中取消处理。
+只读模式纳入缓存键，不复用可写步骤的答案。启动中也可 Skip 或 Abort；请求取消后不再向该进程发送任务。
 
 **子工作流。** `workflow(name, args)` 解析项目 `.pi/workflows`、全局或随包脚本，首次执行把脚本保存到 `<runDir>/nested/`，恢复时使用该副本。支持一层嵌套；child 再调用 workflow 会让 run 失败。child 的普通 agent 与父 run 共用 journal、预算、取消和并发槽，child VM 本身不占 agent 槽；每个 run 最多调用 64 个 child、同时运行 16 个 child VM。必须 await 所有子任务后再 return，不支持以 workflow 脚本偷偷启动脱管后台工作。
 
@@ -201,7 +195,7 @@ workflow({ name: 'migrate-imports', args: { files: ['src/a.ts', 'src/b.ts'] } })
 
 ## 示例工作流
 
-`examples/workflows/` 下有六个可直接运行的例子。它们是纯 JavaScript，只用沙箱提供的全局（`agent`、`parallel`、`pipeline`、`phase`、`log`、`args`、`budget`）——脚本本身不做文件操作，工作都交给子会话，每个子会话有自己的终端 pane。
+`examples/workflows/` 下有六个可直接运行的例子。它们是纯 JavaScript，只用沙箱提供的全局（`agent`、`parallel`、`pipeline`、`phase`、`log`、`args`、`budget`）——脚本本身不做文件操作，工作都交给子会话，每个子会话有自己的会话文件。
 
 保存的工作流按名字查找：先 `<项目>/.pi/workflows/<name>.js`，再 `~/.pi/agent/workflows/<name>.js`，最后随包模板。直接使用内置模板不需要复制：
 
@@ -284,7 +278,7 @@ workflow({ action: 'resume', runId: 'wf-1a2b3c4d5e6f' })
 
 面板里展开 run 并选择 `Resume workflow` 也可以。正在本会话运行中、或被另一个活进程持锁的 run 会被拒绝；死进程留下的锁通过内核文件锁保护的短事务自动回收。完整的持有者记录在 fsync 后原子发布，不再产生“已公开但尚未写 PID”的空锁窗口。接管进程崩溃后内核自动释放事务锁，下次获取会清理可识别的临时记录和兼容门闩，无需删锁。持有者记录带主进程的内核启动身份（Linux boot ID、PID namespace 与 start ticks；macOS boot session UUID 与 libproc 启动时间），PID 被复用时可以证明旧实例已死亡后回收。匹配的活跃/暂停进程不能抢占，身份无法读取时保守拒绝；新获取无法读取启动身份时明确拒绝，不生成 PID-only 锁；旧版无启动身份的记录需要一次人工确认，不能用本地 PID 不存在推断未知命名空间的持有者已死。跨主机、同一 boot 下跨 PID namespace 的记录不通过本地 PID 推断生死。无法识别持有者的旧版空锁/损坏锁，以及旧版无身份的 `lock.reclaim/` 目录仍需人工检查；不能按年龄强删。运行目录必须位于本机文件系统，不支持多主机共享目录的锁协调。snapshot、脚本和 journal 在持锁后读取；journal 读取发生 I/O 错误会拒绝恢复，不能当作空历史继续执行。resume 沿用 run 原始快照里的 `args` 和预算；也可以传 `args` 覆盖、传 `script` 换上改过的脚本（改动会被写回 run 目录，下次 resume 继续用它）。恢复要求还是同一个 pi 会话（run 存在该会话的 artifacts 目录里），重启后继续原会话即可——重启后 `/workflow <runId>` 也能打开磁盘上的 run。
 
-**父进程硬退出。** SIGKILL 无法运行 shutdown 钩子，磁盘快照可能仍显示 `running`。每个父进程按需启动一个独立清理进程，以操作系统管道的 EOF 判断父进程已经退出，只清理带该进程唯一标记的 tmux 子窗格及验证临时目录；关闭窗格前也终止其工具子进程，包括独立进程组中的 `timeout`，不能把窗格消失当成工具已停止。关闭父窗格导致父进程退出时同样适用。仅断开 tmux 客户端不会取消仍在运行的任务。恢复在确认旧锁持有者已死亡（包括尚未回收的僵尸进程）后，先清理旧资源，再启动替代步骤，无需手工删锁。活跃或暂停的持有者不会被抢占。已经 journal 提交的步骤不会重跑；退出时尚未提交的步骤可能重跑，其外部副作用不是 exactly-once，脚本应自行保证幂等。
+**父进程硬退出。** 正常退出时停止 worker，关闭 RPC 管道。SIGKILL 无法运行 shutdown 钩子；Pi 通常会因 stdin EOF 退出，但不保证清除所有独立工具进程或临时目录。恢复时只接管已确认失效的锁，复用 journal 已提交结果。未提交步骤可能重跑，外部副作用应设计为幂等。
 
 **跳过的调用不会被当作已完成重放。** 只有 `completed` 进缓存；`skipped`（面板里手动跳过）和 `failed` 都不会在 resume 或重跑时“冒充”完成——它们会真正重新执行。被跳过时脚本拿到 `null` 并继续，这是用户的决定，不是错误。
 
@@ -295,7 +289,7 @@ workflow({ action: 'resume', runId: 'wf-1a2b3c4d5e6f' })
 - 命令 `/workflow`：TUI 下打开覆盖面板；非 TUI 会话打印文本报告，`/workflow <runId>` 查看指定 run。
 - 快捷键 **Ctrl+Alt+W**（默认绑定，见 `/hotkeys`）：切换面板的打开/关闭。确认页中也可直接关闭，关闭不会执行尚未确认的动作；再次打开保留树的位置与展开状态。
 
-主界面保留 `Subagents` 状态框，仍然展示运行中的所有子代理。历史定义名 `(workflow-subagent)` 不再重复显示；当前定义如 `(worker)` 和自定义 agent 名称正常显示。框底附上运行中 workflow 的名字、简单进度条、`settled/issued` 计数、running 数、累计 tokens、费用以及打开面板的快捷键。进度只反映脚本已发出的调用；脚本产生新调用时分母会增加，不代表预先知道整个脚本的任务总数。脚本仍在运行但没有活跃 agent 时，摘要继续保留。
+主工作空间的 Agents 右栏展示实际调用、消息和用户确认；workflow 控制保留在下述面板。
 
 详情是一个居中、有完整边框的 overlay，四周留出背景，框内完整覆盖；宽度适配窗格并设置上限，高度在打开期间随终端尺寸保持稳定。里面不再重复进度条和用量，也没有底部快捷键提示。使用 Pi 列表的 `❯` 光标、状态符号和主题颜色。
 
@@ -326,16 +320,16 @@ Workflows
 
 动作直接位于树中，没有独立动作菜单：
 
-- **Focus**：运行中的 agent 切到原 tmux pane；已结束的 agent 重新打开原始会话及历史，不自动发送消息。有现存会话 pane 时复用，不创建重复进程。成功后关闭弹窗。Pi 会话沿用原模型、身份和工具权限，但保持交互模式；原生 CLI 会话按原 native session ID 打开。会话或权限快照缺失时明确报错。继续与单个 agent 交互不会替换 workflow 已记录的结果。
+- **Focus**：打开 Agents 右栏查看目标调用，不启动进程或模型。已结束的步骤只读。
 - **Skip**：仅 queued/running 调用提供。确认后停止该调用，脚本立即收到 `null` 并继续；恢复时会重新执行。即使 journal 写入失败也继续执行取消，并在 run 日志中提示持久化错误。排队任务没有会话时不提供 Focus。
 - **Abort workflow**：仅运行中 run 提供。确认后中止脚本及运行中的 agents，保留完成记录。终态遵循先到先得：已发生的失败不被迟到的 Abort 覆盖，已确认的 Abort 也不被迟到的预算错误覆盖；终态立即写入 snapshot。
 - **Resume workflow**：仅 failed/aborted/interrupted run 提供。确认后重放脚本，复用 completed 调用，其余调用重新执行；不是让原进程从停止的指令继续。
 
-Skip、Abort、Resume 使用同一框内的确认页，默认选中 `Cancel`。确认期间目标已结束时拒绝过期动作并显示原因。message/interrupt 操作不放入面板，用户可在真实 pane 中交互。日志、完整用量和返回值仍可通过 status、journal 与 output 文件查看。
+Skip、Abort、Resume 使用同一框内的确认页，默认选中 `Cancel`。确认期间目标已结束时拒绝过期动作并显示原因。message/interrupt 操作不放入面板，用户可在Agents 右栏 中交互。日志、完整用量和返回值仍可通过 status、journal 与 output 文件查看。
 
 `/workflow <runId>` 打开的面板只显示这个 run；该 runId 不在本会话、磁盘上也找不到时给出提示，而不是一个空面板。进程重启之前的 run 也能这样打开——面板会从 artifacts 目录读回来，和 `workflow({ action: 'status' })` 看到的一致。
 
-**这些 agent 也是普通子代理。** 面板里每一行背后都是一个真实 pi 会话，名字形如 `<workflow名>-<label>`（如 `migrate-imports-migrate-src-a-ts`，重名自动加 `-2`），注册在会话命名表里，可以直接用 `subagent_message` 对话——运行中会注入它的窗格，已结束会把它叫回来在原会话上继续回答：
+**步骤也是 Pi 子代理。** 名字形如 <workflow名>-<label>，重名自动加序号。仅运行中的步骤可用 subagent_message 对话：
 
 ```js
 subagent_message({ name: 'migrate-imports-migrate-src-a-ts', message: '为什么你把 X 也改了？' })
@@ -343,12 +337,12 @@ subagent_message({ name: 'migrate-imports-migrate-src-a-ts', message: '为什么
 
 ## 限制
 
-- 并发：每个 run 同时最多 `min(16, CPU 核数 − 2)` 个 agent（下限 2），超出的调用排队；`PI_WORKFLOW_MAX_CONCURRENT_AGENTS` 可以覆盖（每个 agent 是一个真实窗格，机器忙的时候调小）。
+- 并发：每个 run 同时最多 `min(16, CPU 核数 − 2)` 个 agent（下限 2），超出的调用排队；`PI_WORKFLOW_MAX_CONCURRENT_AGENTS` 可以覆盖（每个 agent 是一个独立进程，机器忙的时候调小）。
 - 单次 `parallel` / `pipeline` 最多 4096 项；单个 run 最多 1000 个 `agent()` 调用，再开会被拒绝（`Workflow exceeded 1000 agents in one run`）。按**实际启动次数**计，不是按去重后的键——否则一个反复发同一个调用的死循环永远撞不到这个上限。
 - 设了 `PI_WORKFLOW_TOKEN_BUDGET` 时，预算用尽会让 run 失败（而不是只报个数继续跑）。
 - 支持一层嵌套：child 不能再调用 `workflow()`；每个 run 最多 64 个 child 调用、同时 16 个 child VM，并共享父 run 的预算与 agent 并发限制。
 - 运行锁在 macOS/Linux 上需要 PATH 中的 Python 3（标准库 `fcntl.flock`）；缺失或锁后端失败会明确拒绝执行，不退回不安全的文件年龄判断。
-- 需要 tmux；pi 会话必须有持久化 session 文件，否则 start 直接以 `Cannot run a workflow: …` 拒绝。
+- Pi 会话必须有持久化 session 文件，否则 start 直接以 `Cannot run a workflow: …` 拒绝。
 - `agent()` 只能使用当前会话允许的 agent 定义（与 `subagent` 工具同一套 allowlist），都不满足时会报错。
 - 超时是两层的，都不按整轮的墙钟算：脚本自身 30 分钟没有任何进展、且没有未结算的调用，才中止整轮；单个 `agent()` 调用累计运行 60 分钟仍未结束则以 `failed` 结算，脚本拿到 `null` 继续，其他调用和整轮都不受影响。等待 `ask_question` 回复（状态 `waiting`）默认不设上限：等待是 run 自己要来的状态，进程退出由 watcher 结算，运行时不会在无法证明失联时猜它死掉；只有显式设置 `PI_WORKFLOW_WAIT_TIMEOUT_MS`（毫秒，`0` 关闭）才给等待设上限，超出的等待时间开始计入上面的 60 分钟。`PI_WORKFLOW_CALL_TIMEOUT_MS` 改单调用上限，`0` 关闭。
 - 沙箱无文件系统/网络/计时器，堆上限 256MB；脚本卡死不会拖住 pi 主界面。
@@ -390,4 +384,4 @@ subagent_message({ name: 'migrate-imports-migrate-src-a-ts', message: '为什么
 
 ## 和 subagent 工具的关系
 
-两者共用同一条执行通道：同样的 tmux 窗格、命名表、权限沙箱、状态机、用量统计和 widget。`workflow` 只是把 `agent()` 调用编排成确定性脚本。单个或少量子代理用 `subagent`；成批、分阶段、有可预先写清的依赖结构时用 `workflow`。
+两者共用同一条执行通道：同样的 RPC 进程、命名表、权限沙箱、状态机、用量统计和工作空间事件。`workflow` 只是把 `agent()` 调用编排成确定性脚本。单个或少量子代理用 `subagent`；成批、分阶段、有可预先写清的依赖结构时用 `workflow`。

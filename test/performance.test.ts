@@ -9,8 +9,6 @@ import { getLeafId, summarizeSession } from '../pi-extension/subagents/session.t
 import { WorkflowPanel, createPanelRenderState, workflowSummary } from '../pi-extension/subagents/workflow/ui.ts';
 import { registerWorkflowExtension } from '../pi-extension/subagents/workflow/index.ts';
 import { WorkflowManager } from '../pi-extension/subagents/workflow/manager.ts';
-import extension, { __test__ } from '../pi-extension/subagents/index.ts';
-import { createStatusState } from '../pi-extension/subagents/status.ts';
 import { deferred, fixture, script } from './helpers/workflow.ts';
 
 for (const ending of ['', '\r\n \t\r\n']) it(`leaf lookup reads only the final record, preserving UTF-8 across chunks (${JSON.stringify(ending)})`, t => {
@@ -150,60 +148,4 @@ it('the status widget provider excludes finished workflow histories', async t =>
     assert.equal(views().length, 1);
     assert.equal(views()[0].meta.name, 'active');
   } finally { for (const hook of hooks) await hook({ reason: 'quit' }, ctx); gate.resolve(); }
-});
-
-it('typing does not rebuild workflow views and idle/headless sessions start no widget timer', async t => {
-  let clock = Date.now();
-  t.mock.method(Date, 'now', () => clock);
-  const hooks = new Map<string, Function[]>(), tools = new Map<string, any>();
-  let factory: Function | undefined;
-  const api: any = { on(event: string, handler: Function) { hooks.set(event, [...(hooks.get(event) ?? []), handler]); },
-    registerTool(tool: any) { tools.set(tool.name, tool); }, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {},
-    getThinkingLevel: () => 'off', getAllTools: () => [], sendMessage() {},
-  };
-  const ctx: any = { cwd: tmpdir(), hasUI: true, ui: { notify() {}, setWidget(_key: string, value: Function) { factory = value; } },
-    sessionManager: { getSessionFile: () => join(tmpdir(), 'perf-parent.jsonl'), getSessionId: () => 'perf', getSessionDir: () => tmpdir() } };
-  extension(api);
-  for (const hook of hooks.get('session_start') ?? []) await hook({}, ctx);
-  await tools.get('workflow').execute('status', { action: 'status' }, undefined, undefined, ctx);
-  const running = WorkflowManager.prototype.running, list = WorkflowManager.prototype.list, interval = globalThis.setInterval;
-  let views = 0, timers = 0;
-  WorkflowManager.prototype.running = function () { views++; return running.call(this); };
-  WorkflowManager.prototype.list = function () { views++; return list.call(this); };
-  globalThis.setInterval = ((...args: any[]) => { timers++; return (interval as any)(...args); }) as typeof interval;
-  try {
-    __test__.runningSubagents.set('perf', { id: 'perf', name: 'perf', cli: 'codex', startTime: Date.now(), statusState: createStatusState({ source: 'codex', startTimeMs: Date.now() }) } as any);
-    __test__.updateWidget();
-    const child = __test__.runningSubagents.get('perf')!;
-    const statusState = child.statusState;
-    let statusReads = 0;
-    Object.defineProperty(child, 'statusState', { get() { statusReads++; return statusState; } });
-    const widget = factory!({}, {});
-    const before = views;
-    for (let i = 0; i < 100; i++) widget.render(100);
-    assert.equal(views, before, '100 input/stream redraws must reuse the refresh snapshot');
-    assert.equal(statusReads, 1, 'unchanged redraws must not reclassify or format every child');
-    child.name = 'updated-child';
-    widget.invalidate();
-    assert.match(widget.render(100).join(String.fromCharCode(10)), /updated-child/);
-    assert.equal(statusReads, 2, 'invalidation must reveal changed content');
-    widget.render(60);
-    assert.equal(statusReads, 3, 'resize must rebuild the frame at the new width');
-    clock += 1000;
-    widget.render(60);
-    assert.equal(statusReads, 4, 'elapsed labels must refresh on the next second');
-    const summary = workflowSummary({ progress: 0.5, totalCount: 2, activeCount: 1, meta: { name: 'active' }, usage: {},
-      get calls() { throw new Error('widget must use the existing progress aggregate'); } } as any, 100).join('\n');
-    assert.match(summary, /1\/2 settled/);
-    __test__.runningSubagents.clear();
-    __test__.startWidgetRefresh();
-    ctx.hasUI = false;
-    __test__.runningSubagents.set('perf', {} as any);
-    __test__.startWidgetRefresh();
-    assert.equal(timers, 0);
-  } finally {
-    __test__.runningSubagents.clear();
-    WorkflowManager.prototype.running = running; WorkflowManager.prototype.list = list; globalThis.setInterval = interval;
-    for (const hook of hooks.get('session_shutdown') ?? []) await hook({ reason: 'quit' }, ctx);
-  }
 });

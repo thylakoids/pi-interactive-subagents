@@ -78,7 +78,6 @@ class FakeSubagentService implements WorkflowSubagentService {
   structured = new Map<string, unknown>();
   structuredMissing = new Set<string>();
   /** Agent name → kind, for the definitions this fake pretends to have. */
-  kinds = new Map<string, "pi" | "cli">();
   /** What the parent session is running, for children that inherit. */
   sessionModel: { model?: string; thinking?: string } = {};
   /** Tokens each spawned agent reports, for budget tests. */
@@ -95,10 +94,6 @@ class FakeSubagentService implements WorkflowSubagentService {
     return { allowed: [...this.allowed], unknown: (name: string) => !this.allowed.includes(name) };
   }
 
-  /** Overridable per test; a `cli:` definition reports "cli". */
-  agentKind(name: string): "pi" | "cli" | undefined {
-    return this.kinds.get(name) ?? (this.allowed.includes(name) ? "pi" : undefined);
-  }
 
   sessionDefaults(): { model?: string; thinking?: string } {
     return this.sessionModel;
@@ -1438,8 +1433,7 @@ return 'done';
 
   it("rejects invalid agent options before scheduling with specific diagnostics", async () => {
     service = new FakeSubagentService();
-    service.allowed = ["worker", "scout", "claude-cli"];
-    service.kinds.set("claude-cli", "cli");
+    service.allowed = ["worker", "scout"];
     const manager = createManager();
     const cases = [
       { name: "unknown-agent", opts: { label: "x", agent: "nope" }, error: /unknown agent "nope"/, caught: true },
@@ -1454,7 +1448,7 @@ return 'done';
       { name: "non-object-schema", opts: { label: "one", schema: { type: "string" } }, error: /type: 'object'/ },
       {
         name: "cli-schema", opts: { label: "one", agent: "claude-cli", schema: { type: "object", properties: {} } },
-        error: /external CLI/,
+        error: /unknown agent/,
       },
     ];
     for (const { name, opts, error, caught } of cases) {
@@ -1608,7 +1602,6 @@ return 'done';
 
   it("accepts agentType as a name for agent, and refuses both at once", async () => {
     service = new FakeSubagentService();
-    service.kinds.set("cli-agent", "cli");
     const manager = createManager();
     const script = `export const meta = { name: 'agenttype', description: 'x' }
 await agent('one', { label: 'one', agentType: 'scout' });
@@ -1627,13 +1620,9 @@ return 'ok';
     assert.match(String(failed.error), /both agent "scout" and agentType "worker"/);
   });
 
-  it("does not default an anonymous call to an external-CLI agent", async () => {
-    // `claude-cli` sorts first in the bundled agents directory, so "the first
-    // allowed agent" used to mean an Anthropic CLI pane for every call that
-    // named none — the one backend this plugin does not run on.
+  it("selects worker even when a custom profile sorts first", async () => {
     service = new FakeSubagentService();
-    service.allowed = ["claude-cli", "worker"];
-    service.kinds.set("claude-cli", "cli");
+    service.allowed = ["scout", "worker"];
     const manager = createManager();
     const script = `export const meta = { name: 'anon-agent', description: 'x' }
 await agent('one', { label: 'one' });
@@ -1641,7 +1630,7 @@ return 'ok';
 `;
     const view = await (await manager.start({ source: script, args: {} })).execute();
     assert.equal(view.status, "completed", view.error);
-    assert.equal(service.spawns[0].agentType, "worker", "the first non-CLI agent, not the CLI one");
+    assert.equal(service.spawns[0].agentType, "worker", "prefer worker");
   });
 
   it("enforces the token ceiling and lets a budget-aware script stop on its own", async () => {

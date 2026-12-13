@@ -37,7 +37,6 @@ export function fixture(
   const service: WorkflowSubagentService = {
     isAvailable: () => ({ ok: true }),
     allowedAgents: () => ({ allowed: ['worker', 'scout', 'researcher', 'workflow-subagent'], unknown: name => !['worker', 'scout', 'researcher', 'workflow-subagent'].includes(name) }),
-    agentKind: () => 'pi',
     sessionDefaults: () => ({}),
     takenNames: () => new Set(calls.map(call => call.name)),
     status: () => undefined,

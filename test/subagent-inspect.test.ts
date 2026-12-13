@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspectNamedSubagent } from "../pi-extension/subagents/lifecycle.ts";
 import { registerName } from "../pi-extension/subagents/session.ts";
-import { writeSubagentActivityFile, type SubagentActivityPhase, type SubagentActivityState } from "../pi-extension/subagents/activity.ts";
+import { type SubagentActivityPhase, type SubagentActivityState } from "../pi-extension/subagents/activity.ts";
 
 function fixture(t: any) {
   const dir = mkdtempSync(join(tmpdir(), "pi-inspect-"));
@@ -23,7 +23,7 @@ function fixture(t: any) {
       latestEvent: phase === "waiting" ? "ask_question" : "session_start", phase,
       agentActive: phase === "active", turnActive: false, providerActive: false, toolActive: false,
     };
-    writeSubagentActivityFile(activityFile, value);
+    writeFileSync(activityFile, JSON.stringify(value));
   };
   save();
   return { dir, sessionFile, activityFile, execution, entry, running, save, activity };
@@ -77,7 +77,7 @@ it("saved completion, interrupts and legacy stops remain readable", t => {
   for (const [extra, state, evidenceAt, reason] of [
     [{ finishedAt: 180 }, "finished", 180, /did not resume/],
     [{ interrupt: { requestedAt: 170 } }, "interrupt_requested", 170, /cleanup is pending/],
-    [{ interrupt: { requestedAt: 170, settledAt: 190 } }, "interrupted", 190, /pane was closed/],
+    [{ interrupt: { requestedAt: 170, settledAt: 190 } }, "interrupted", 190, /launch was closed/],
     [{ stop: { requestedAt: 170 } }, "interrupt_requested", 170, /not been confirmed/],
     [{ finishedAt: 175, stop: { requestedAt: 170, confirmedAt: 190, reason: "Owned pane and processes absent." } }, "interrupted", 190, /Owned pane and processes absent/],
   ] as const) {
@@ -92,7 +92,7 @@ it("saved completion, interrupts and legacy stops remain readable", t => {
   const requested = inspectNamedSubagent(f.dir, "worker", { ...f.running, interruptRequested: true }, 200);
   assert.equal(requested.state, "interrupt_requested");
   assert.equal(requested.evidenceAt, null, "a boolean intent has no independently recorded request time");
-  assert.match(requested.reason, /pane cleanup is pending/);
+  assert.match(requested.reason, /cleanup is pending/);
 });
 
 it("missing, malformed and wrong-launch activity remain explicit unknown evidence", t => {

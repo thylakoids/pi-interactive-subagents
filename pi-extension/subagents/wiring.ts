@@ -1,21 +1,17 @@
 /**
  * Wires the workflow runtime into the interactive-subagent plugin.
  *
- * Everything workflow agents need already exists here — panes, names,
+ * Everything workflow agents need already exists here — processes, names,
  * permission sandboxes, watchers, status classification and usage stats. This
  * module exposes that as a service object so the runtime in `./workflow` can
  * spawn and observe agents without a second execution path, and it registers
  * the `workflow` tool, the `/workflow` command, the shortcut and the panel.
  */
 import { join as joinPath, dirname } from "node:path";
-import { writeFileSync, unlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { getSessionId, type NameRegistry, type NameRegistryEntry } from "./session.ts";
-import { classifyStatus, formatStatusDetail } from "./status.ts";
+import type { NameRegistry } from "./session.ts";
 import { cleanupVerifyScratch } from "./workflow/readonly.ts";
-import { isMuxAvailable, muxSetupHint, closeSurfaceTree, reapSurfaceOwner } from "./tmux.ts";
-import { surfaceOwnerDirectory } from "./surface-owner.ts";
 import type { RunningSubagent, SubagentResult, SubagentMessageResult } from "./index.ts";
 import type {
   WorkflowSubagentCompletion,
@@ -51,7 +47,7 @@ export interface SubagentPluginSurface {
       readOnly?: boolean;
       /**
        * Cancels the launch before the child starts: the launcher checks it
-       * before creating a pane, during the shell-ready wait, and before sending
+       * before creating a process, during RPC startup, and before sending
        * the command. It never stops a child that already started.
        */
       signal?: AbortSignal;
@@ -61,19 +57,14 @@ export interface SubagentPluginSurface {
   steer(running: RunningSubagent, message: string): Promise<SubagentMessageResult>;
   resolveRunning(name: string): { running: RunningSubagent } | { error: string };
   runningSubagents: Map<string, RunningSubagent>;
-  /** Shared with manual launches, including names whose panes are still opening. */
+  /** Shared with manual launches, including names whose processes are still opening. */
   reservedNames?: Set<string>;
-  closeSurface?: (surface: string) => void | Promise<void>;
-  registerName(artifactDir: string, name: string, value: NameRegistryEntry): void;
+  stop: (running: RunningSubagent) => void | Promise<void>;
   readNameRegistry(artifactDir: string): NameRegistry;
   getArtifactDir(sessionDir: string, sessionId: string): string;
-  updateWidget(): void;
-  startWidgetRefresh(): void;
   discoverAgents(): string[];
   /** Agent names and whether each is known to the caller's allowlist. */
   isAgentAllowed(name: string): boolean;
-  /** Whether a definition runs as a pi child or as an external coding CLI. */
-  agentKind(name: string): "pi" | "cli" | undefined;
   sessionSnapshot(): { sessionFile: string; sessionId: string; sessionDir: string };
   /** The parent session's model and thinking level, for children that inherit. */
   sessionDefaults(): { model?: string; thinking?: string };
@@ -88,11 +79,10 @@ export interface SubagentPluginSurface {
  * The returned object is the ONLY way workflow code touches subagents: it
  * carries the same per-agent sandbox (tool allowlist, model, identity) the
  * `subagent` tool computes, so a workflow agent is indistinguishable from a
- * hand-started one in the pane, the registry and the status widget.
+ * hand-started one in the process, the registry and the workspace.
  */
 export function createWorkflowSubagentService(surface: SubagentPluginSurface): WorkflowSubagentService {
   const reserved = surface.reservedNames ?? new Set<string>();
-  const close = surface.closeSurface ?? closeSurfaceTree;
   const takenNames = () => {
     const names = new Set(reserved);
     for (const running of surface.runningSubagents.values()) names.add(running.name);
@@ -102,9 +92,7 @@ export function createWorkflowSubagentService(surface: SubagentPluginSurface): W
   };
 
   return {
-    ownership: { current: surfaceOwnerDirectory, reap: reapSurfaceOwner },
     isAvailable() {
-      if (!isMuxAvailable()) return { ok: false, reason: muxSetupHint() };
       if (!surface.sessionSnapshot().sessionFile) {
         return { ok: false, reason: "no session file (start pi with a persistent session to run workflows)" };
       }
@@ -172,12 +160,6 @@ export function createWorkflowSubagentService(surface: SubagentPluginSurface): W
         );
 
         ownedRunning = running;
-        surface.registerName(surface.getArtifactDir(snapshot.sessionDir, snapshot.sessionId), running.name, {
-          sessionFile: running.sessionFile,
-          sessionId: getSessionId(running.sessionFile),
-        });
-        surface.startWidgetRefresh();
-
         const controller = new AbortController();
         running.abortController = controller;
         const completion = surface
@@ -193,7 +175,7 @@ export function createWorkflowSubagentService(surface: SubagentPluginSurface): W
       } catch (error) {
         if (ownedRunning) {
           ownedRunning.abortController?.abort();
-          try { await close(ownedRunning.surface); } catch { /* only the failed launch's owned surface */ }
+          try { await surface.stop(ownedRunning); } catch { /* only the failed launch's owned surface */ }
           cleanupVerifyScratch(ownedRunning.verifyScratchDir);
           if (surface.runningSubagents.get(ownedRunning.id) === ownedRunning) {
             surface.runningSubagents.delete(ownedRunning.id);
@@ -212,18 +194,8 @@ export function createWorkflowSubagentService(surface: SubagentPluginSurface): W
     },
 
     async stop(name: string) {
-      // Closing the pane ends the child process; the watcher then observes the
-      // exit on its own, so the run's outcome stays accurate instead of being
-      // reported as an abort of the watcher.
       const resolved = surface.resolveRunning(name);
-      if ("error" in resolved) return;
-      try { writeFileSync(`${resolved.running.sessionFile}.workflow-aborted`, "aborted"); } catch {}
-      try { unlinkSync(`${resolved.running.sessionFile}.ask`); } catch {}
-      try {
-        await close(resolved.running.surface);
-      } catch {
-        // Pane already gone.
-      }
+      if ("running" in resolved) await surface.stop(resolved.running);
     },
 
     focus: (name, sessionFile) => surface.focus(name, sessionFile),
@@ -231,14 +203,8 @@ export function createWorkflowSubagentService(surface: SubagentPluginSurface): W
     status(name: string) {
       const resolved = surface.resolveRunning(name);
       if ("error" in resolved) return undefined;
-      const running = resolved.running;
-      const now = Date.now();
-      const snapshot = classifyStatus(running.statusState, now);
-      return { kind: snapshot.kind, detail: formatStatusDetail(snapshot) };
-    },
-
-    agentKind(name: string) {
-      return surface.agentKind(name);
+      const { state, detail } = resolved.running.row;
+      return { kind: state === 'waiting' || state === 'starting' ? state : 'active', detail: detail || state };
     },
 
     sessionDefaults() {

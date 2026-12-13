@@ -195,7 +195,7 @@ export function prepareScriptSource(source: string, args: unknown, maxItemsPerBa
 /**
  * How many agents may run at once.
  *
- * Each one is a real pi session in its own pane, so the ceiling is about the
+ * Each agent uses its own Pi RPC process, so the ceiling is about the
  * machine, not the model: a busy laptop wants fewer. Overridable because the
  * right number depends on what else the user has running.
  */

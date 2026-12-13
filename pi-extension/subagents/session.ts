@@ -57,7 +57,7 @@ function getForkContentLines(parentSessionFile: string): string[] {
 }
 
 export function seedSubagentSessionFile(params: {
-  mode: SeededSubagentSessionMode;
+  mode: SeededSubagentSessionMode | "standalone";
   parentSessionFile: string;
   childSessionFile: string;
   childCwd: string;
@@ -68,7 +68,7 @@ export function seedSubagentSessionFile(params: {
     id: randomUUID(),
     timestamp: new Date().toISOString(),
     cwd: params.childCwd,
-    parentSession: params.parentSessionFile,
+    parentSession: params.mode === "standalone" ? undefined : params.parentSessionFile,
   };
   const contentLines =
     params.mode === "fork" ? getForkContentLines(params.parentSessionFile) : [];
@@ -173,8 +173,12 @@ export interface NameRegistryEntry {
     startedAt: number;
     activityFile?: string;
     finishedAt?: number;
-    surface?: string;
-    surfaceOwnership?: { owner: string; panePid: number; serverPid: number };
+    task?: string;
+    model?: string;
+    workflow?: boolean;
+    state?: 'done' | 'failed' | 'interrupted';
+    detail?: string;
+    rpc?: boolean;
     interrupt?: { requestedAt: number; settledAt?: number; reason?: string };
     /** Read-only compatibility with historical stop snapshots. */
     stop?: { requestedAt: number; confirmedAt?: number; reason?: string };
@@ -216,7 +220,7 @@ export function registerName(
     if (!entry.execution && registry[name]?.sessionFile === entry.sessionFile) {
       entry = { ...entry, execution: registry[name].execution };
     }
-    registry[name] = entry;
+    Object.defineProperty(registry, name, { value: entry, enumerable: true, configurable: true });
     writeNameRegistry(artifactDir, registry);
   } catch {
     // Best-effort: a failed registration only means resume-by-name won't find

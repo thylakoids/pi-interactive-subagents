@@ -6,7 +6,7 @@
  * `pipeline()` stages, collects structured results, and returns a value. The
  * script never runs model calls itself — every `agent()` goes through the
  * plugin's interactive subagent service, so each one is a real pi session in
- * its own tmux pane that the user can watch and drive.
+ * an independent RPC process that the user can watch and drive.
  *
  * Terminology mirrors Claude Code's Workflow tool:
  *  - run      one execution of a script, identified by `runId`, persisted under
@@ -232,7 +232,7 @@ export interface WorkflowAgentOutcome {
 /**
  * Service the runtime uses to spawn and observe interactive subagents.
  * Implemented by index.ts on top of the existing launch/watch/steer path so
- * workflow agents share the plugin's panes, registry, status machine and
+ * workflow agents share the plugin's workers, registry, status machine and
  * permission checks instead of getting a second, parallel execution path.
  */
 export interface WorkflowSubagentRequest {
@@ -267,7 +267,7 @@ export interface WorkflowSubagentRequest {
   nonInteractive?: boolean;
   /**
    * Cancels this spawn before the child starts. The launcher checks it before
-   * it creates a pane, while it waits for the pane's shell, and again before it
+   * it creates a worker, while it waits for the worker's shell, and again before it
    * sends the command: once aborted it closes any surface it opened and never
    * starts the child. An already-aborted signal means "do not spawn at all".
    *
@@ -303,9 +303,9 @@ export interface WorkflowSubagentService {
   isAvailable(): { ok: true } | { ok: false; reason: string };
   spawn(request: WorkflowSubagentRequest): Promise<WorkflowSubagentHandle>;
   steer(name: string, message: string): Promise<SubagentMessageResult>;
-  /** Stop a running agent by its display name (closes its pane). */
+  /** Stop a running agent by its display name (closes its worker). */
   stop(name: string): void;
-  /** Bring the agent's pane into view, running or finished. */
+  /** Bring the agent's worker into view, running or finished. */
   focus(name: string, sessionFile?: string): { ok: true } | { error: string } | Promise<{ ok: true } | { error: string }>;
   /** Live status line for a running agent, for the observability panel. */
   status(name: string): WorkflowSubagentLiveStatus | undefined;
@@ -313,11 +313,6 @@ export interface WorkflowSubagentService {
   takenNames(): Set<string>;
   /** Agent definitions the caller is allowed to spawn, and their kinds. */
   allowedAgents(): { allowed: string[]; unknown: (name: string) => boolean };
-  /**
-   * How an agent definition runs. A `cli:` definition is an external coding
-   * agent in a pane, which cannot carry a schema or a workflow's data contract.
-   */
-  agentKind(name: string): "pi" | "cli" | undefined;
   /**
    * The parent session's resolved model and thinking level, used only when
    * neither the call nor the definition names one. Never preferred over a

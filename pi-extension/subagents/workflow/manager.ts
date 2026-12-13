@@ -189,7 +189,7 @@ export class WorkflowRun {
   private readonly replayedLogged = new Set<string>();
   /**
    * Names this run has handed out but the service has not seen yet: the service
-   * only learns a name once its pane launch resolves, so without a local claim
+   * only learns a name once its worker launch resolves, so without a local claim
    * a fan-out of same-label calls reads one taken-set and picks one name.
    */
   private readonly reservedNames = new Set<string>();
@@ -402,7 +402,7 @@ export class WorkflowRun {
     // an alias. Authorization still checks the effective worker definition.
     const legacyAlias = requestedAgent === "workflow-subagent" && defined.unknown(requestedAgent);
     const agentType = legacyAlias ? "worker" : requestedAgent ??
-      inferAgentType(defined.allowed, (name) => this.manager.service.agentKind(name));
+      (defined.allowed.includes("worker") ? "worker" : defined.allowed[0]);
     if (!agentType) {
       throw new WorkflowScriptError(
         `agent() needs an agent type: none was given and none is configured. Available: ${defined.allowed.join(", ") || "(none)"}.`,
@@ -416,22 +416,6 @@ export class WorkflowRun {
     if (!parsed.prompt.trim()) {
       throw new WorkflowScriptError("agent() requires a non-empty prompt.");
     }
-    if (this.manager.service.agentKind(agentType) === "cli" && this.snapshot.budgetTotal != null) {
-      throw new WorkflowScriptError("Token budgets require Pi agents; external CLI usage is not reported. Remove the budget or use a Pi agent.");
-    }
-    if (parsed.opts.readOnly && this.manager.service.agentKind(agentType) === "cli") {
-      throw new WorkflowScriptError("readOnly requires a Pi agent; external CLI permissions cannot be enforced.");
-    }
-    // A `cli:` definition is an external coding agent: it runs its own toolset
-    // and cannot answer through a schema sidecar. Say so here rather than
-    // letting the child finish and reporting that it never called the tool.
-    if (parsed.opts.schema && this.manager.service.agentKind(agentType) === "cli") {
-      throw new WorkflowScriptError(
-        `agent() asked "${agentType}" for a structured result, but that definition is an external CLI ` +
-          "(cli:), which cannot return one. Use a pi agent for schema calls, or drop the schema.",
-      );
-    }
-
     let label = parsed.opts.label?.trim() || (legacyAlias ? "workflow-subagent" : agentType);
     const identity = {
       kind: scope ? `agent:${scope.namespace}` : "agent",
@@ -723,11 +707,11 @@ export class WorkflowRun {
   }
 
   /**
-   * Stop everything the run owns: abort the script, close the panes, and settle
+   * Stop everything the run owns: abort the script, close the workers, and settle
    * every waiting call so the script's `await` cannot hang.
    *
    * Shared by abort and by a fatal failure, because a run that failed on its
-   * own must not leave agents running and a queue still launching panes — the
+   * own must not leave agents running and a queue still launching workers — the
    * script is over, but nothing else knows it.
    */
   private teardown(reason: string): void {
@@ -759,7 +743,7 @@ export class WorkflowRun {
       });
     }
     // A call the user skipped while it was still queued is settled: the script
-    // has already acted on that decision. Launching it now would open a pane
+    // has already acted on that decision. Launching it now would open a worker
     // nobody waits for and journal a second, "completed" line for the same
     // call — which resume would replay as a real answer.
     if (isCallSettled(liveCall.status)) {
@@ -784,7 +768,7 @@ export class WorkflowRun {
     let name = this.uniqueName(liveCall.label);
     liveCall.name = name;
 
-    // Registered before the spawn so a skip that lands while the pane is still
+    // Registered before the spawn so a skip that lands while the worker is still
     // launching cancels the launch and releases its slot immediately. A service
     // that ignores cancellation still has its late handle stopped on return.
     const abandonment = new AbortController();
@@ -835,20 +819,20 @@ export class WorkflowRun {
             ? [this.manager.structuredOutputExtension]
             : undefined,
         cwd,
-        // Cancels a spawn whose call is settled before the pane exists. The
+        // Cancels a spawn whose call is settled before the worker exists. The
         // launcher closes anything it opened and never starts the child.
         signal: abandonment.signal,
       });
       // Own the completion before any branch can walk away from it. Every path
       // below (a settled call, a timeout, an abort) stops waiting at some point,
-      // and a watcher that throws after its pane is closed must not surface as
+      // and a watcher that throws after its worker is closed must not surface as
       // an unhandled rejection. One handler here covers all of them.
       const completion = settleCompletion(handle.completion);
       liveCall.sessionFile = handle.sessionFile;
-      // A skip (or an abort) can land while the pane is still launching: the
+      // A skip (or an abort) can land while the worker is still launching: the
       // call is then already settled and has no handle to stop, so the handle
       // that arrives late must be closed here. Otherwise a call the user
-      // declined keeps a live pane and keeps writing files, and its journal
+      // declined keeps a live worker and keeps writing files, and its journal
       // line would be written over the decision that was already acted on.
       if (isCallSettled(liveCall.status)) {
         this.manager.service.stop(handle.name);
@@ -1038,7 +1022,7 @@ export class WorkflowRun {
   private uniqueName(base: string): string {
     const taken = this.manager.service.takenNames();
     // This run's own claims matter as much as the service's: a same-label
-    // fan-out resolves all its names before the first pane launch registers
+    // fan-out resolves all its names before the first worker launch registers
     // one, and duplicate names make stop/focus/message ambiguous.
     for (const reserved of this.reservedNames) taken.add(reserved);
     const slug = base.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "agent";
@@ -1106,7 +1090,7 @@ export class WorkflowRun {
         this.snapshot.error = this.error;
         // A script that failed on its own (syntax error, thrown error, the
         // watchdog) has not stopped its agents or its queue: they would keep
-        // opening panes and spending tokens after the run is already over.
+        // opening workers and spending tokens after the run is already over.
         this.teardown(this.error);
       }
       this.snapshot.status = this.status;
@@ -1761,23 +1745,6 @@ function assertSatisfiableSchema(schema: Record<string, unknown>): void {
   }
 }
 
-/** The bundled definition a call runs as when nothing names one. */
-const DEFAULT_WORKFLOW_AGENT = "worker";
-
-/**
- * The agent a call runs as when neither the call nor the meta names one.
- *
- * It has to be a pi subagent. A `cli:` definition would open an external coding
- * agent in the pane — a different tool, with its own model and no pi tool layer
- * — which is never what "just run this prompt" means.
- */
-function inferAgentType(
-  allowed: string[],
-  kindOf: (name: string) => "pi" | "cli" | undefined,
-): string | undefined {
-  if (allowed.includes(DEFAULT_WORKFLOW_AGENT)) return DEFAULT_WORKFLOW_AGENT;
-  return allowed.find((name) => kindOf(name) !== "cli") ?? allowed[0];
-}
 
 function addUsage(previous?: WorkflowUsage, current?: WorkflowUsage): WorkflowUsage | undefined {
   if (!previous && !current) return undefined;
@@ -1821,7 +1788,7 @@ type SettledCompletion<T> = { ok: true; value: T } | { ok: false; error: unknown
  * Take ownership of a subagent completion the moment its handle exists.
  *
  * Every branch afterwards may stop waiting (a settled call, a timeout, an
- * abort, a closed pane), and a watcher that throws when its pane disappears
+ * abort, a closed worker), and a watcher that throws when its worker disappears
  * must not become an unhandled rejection. This is the only place that turns a
  * completion rejection into a value; the caller still decides whether it is
  * reported as a failed call, so no error is swallowed silently.

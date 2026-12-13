@@ -3,7 +3,7 @@
 # Linux end-to-end image for the workflow runtime.
 #
 # Why an image: the read-only verification backend needs a real Linux kernel
-# with unprivileged user namespaces (bubblewrap), and the live E2Es need tmux,
+# with unprivileged user namespaces (bubblewrap), and the integration tests need
 # ps and a non-root user. None of that can be smuggled into a macOS host, and a
 # sandbox-less run is not acceptance evidence.
 #
@@ -26,10 +26,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PI_CODING_AGENT_DIR=/home/node/.pi/agent
 
 # bubblewrap is the backend; procps provides the ps/kill the wrapper's watchdog
-# uses; tmux, git and ca-certificates are what the terminal suites and pi need.
+# uses; git and ca-certificates are what the terminal suites and pi need.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      bubblewrap procps python3 tmux git ca-certificates rsync \
+      bubblewrap procps python3 git ca-certificates rsync \
  && rm -rf /var/lib/apt/lists/*
 
 # The published CLI, not this package's peer dependency: the E2Es must exercise

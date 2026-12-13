@@ -25,7 +25,7 @@ import type { WorkflowRunView, WorkflowSubagentService } from "./types.ts";
 
 export interface WorkflowExtensionOptions {
   service: WorkflowSubagentService;
-  widget?: { bind(views: () => WorkflowRunView[], shortcut: string): void; refresh(): void };
+  widget?: { bind(views: () => WorkflowRunView[], shortcut: string): void; refresh(): void; launching?(delta: number): void };
   /** Shortcut id, shown in /hotkeys. */
   shortcut?: string;
 }
@@ -141,7 +141,7 @@ export function registerWorkflowExtension(pi: ExtensionAPI, options: WorkflowExt
     return { manager, panel };
   };
 
-  const startRun = async (
+  const prepareRun = async (
     params: {
       action: string;
       script?: string;
@@ -187,6 +187,13 @@ export function registerWorkflowExtension(pi: ExtensionAPI, options: WorkflowExt
     void run.execute();
     options.widget?.refresh();
     return run.view();
+  };
+
+  const startRun: typeof prepareRun = async (params, ctx) => {
+    if (params.action === 'status') return prepareRun(params, ctx);
+    options.widget?.launching?.(1);
+    try { return await prepareRun(params, ctx); }
+    finally { options.widget?.launching?.(-1); }
   };
 
   const resolveSource = (params: { script?: string; name?: string }, ctx: ExtensionContext): { source: string; filename: string } => {
@@ -345,7 +352,7 @@ export function registerWorkflowExtension(pi: ExtensionAPI, options: WorkflowExt
   pi.on("session_shutdown", async () => {
     // Anything still in flight settles after this point, when every handle
     // this extension holds is stale: drop the ctx, refuse to notify, and stop
-    // the agents so no pane is left running with nobody listening.
+    // the agents so no worker is left running with nobody listening.
     sessionLive = false;
     latestCtx = null;
     // The overlay's refresh timer dies with the session even if the TUI never
@@ -408,7 +415,7 @@ function formatStartMessage(action: string, view: WorkflowRunView): string {
     `run:    ${view.runId}\n` +
     `script: ${view.scriptPath}${reuse}\n` +
     `${planned}${view.maxConcurrent} running at once\n\n` +
-    `Each agent runs in its own pane. Do NOT poll or fabricate results — you will be woken when the run settles. ` +
+    `Each agent runs in its own worker. Do NOT poll or fabricate results — you will be woken when the run settles. ` +
     `The user can open /workflow to watch it.`
   );
 }

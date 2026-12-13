@@ -75,7 +75,7 @@ opt-in 的判定条件写得很具体：用户提示里出现 `ultracode`、会�
 
 `script.ts` 要求首句 `export const meta = {...}`，把 `export` 改写成 `const` 后交给沙箱（其余字节不动，报错行号与用户脚本一致）；meta 按 JSON 值严格解析（接受单引号、无引号键、尾逗号；拒绝模板串、标识符、调用），字段为 `name`（1-64 位 `[A-Za-z0-9._-]`）、非空 `description`、可选 `phases: string[]`、可选默认 `agent`。
 
-模型侧工具名 `workflow`，参数 `action: start|resume|status|list|guide` + `script | name | args | runId`。已保存工作流按 `.pi/workflows/<name>.js`、`$PI_CODING_AGENT_DIR/workflows/<name>.js`、随包 `examples/workflows/<name>.js` 顺序查找。`list` 和 `guide` 只读，不需要 tmux、持久化会话或子代理配置，也不会启动模型调用；`list` 展示 description、`whenToUse`、phases 和路径，`guide` 返回完整指南或某个可运行模板。
+模型侧工具名 `workflow`，参数 `action: start|resume|status|list|guide` + `script | name | args | runId`。已保存工作流按 `.pi/workflows/<name>.js`、`$PI_CODING_AGENT_DIR/workflows/<name>.js`、随包 `examples/workflows/<name>.js` 顺序查找。`list` 和 `guide` 只读，不需要持久化会话或子代理配置，也不会启动模型调用；`list` 展示 description、`whenToUse`、phases 和路径，`guide` 返回完整指南或某个可运行模板。
 
 工具描述由 `authoring.ts` 生成，包含 opt-in 门槛、pipeline-first 规则、一个完整 `meta` + `pipeline` 范例、错误/恢复语义和规模建议；完整 runtime 声明由 `guide` 或 skill 按需提供。`PI_WORKFLOW_SIZE=small|medium|large|unrestricted` 控制约 5/10/50 次调用的规划后缀，默认 medium，`unrestricted` 省略数字；它不是运行时配额。`package.json` 注册随包 `workflow-authoring` skill，skill 再按需引用长文和模板。
 
@@ -95,7 +95,7 @@ opt-in 的判定条件写得很具体：用户提示里出现 `ultracode`、会�
 
 `agent({ schema })` 时，本次调用在 run 目录下建 `calls/<callKey>/`，写 `schema.json`、清掉上一轮的 `result.json`（重跑不能继承上次的答案）；子代理通过 `-e` 额外加载 `structured-output.ts`（`PI_SUBAGENT_SCHEMA_FILE` / `PI_SUBAGENT_RESULT_FILE` 环境变量），该扩展把 JSON Schema 的子集（object/array/enum/number/integer/boolean/null/string）转成 TypeBox 参数，注册必须调用一次的 `structured_output` 工具。结束后宿主读 `result.json`：缺失即记为 failed（“the agent finished without calling structured_output”），成功则 `agent()` 返回校验过的对象。
 
-启动前先 lint schema：根必须是 `{type:'object', properties}`，`required` ⊆ `properties`——不满足的直接报错，而不是等烧完模型调用才失败。对 `cli:` 型 agent 要求 schema 也在启动前拒绝：那条路径不会加载 structured-output 扩展，错误信息只会误导成“子代理没调用工具”。
+启动前先 lint schema：根必须是 `{type:'object', properties}`，`required` ⊆ `properties`——不满足的直接报错，而不是等烧完模型调用才失败。旧版 CLI 定义不参与发现。
 
 ### 3.5 journal 与 resume
 
@@ -117,10 +117,10 @@ run 落定（completed/failed/aborted）时 `onSettled` 调 `pi.sendMessage({ cu
 
 可观测性（`ui.ts` + `index.ts`）：
 
-- 不单独新增 workflow widget；既有 Subagents 状态框底部附运行中的 workflow 摘要、进度、用量和快捷键，仍展示所有运行子代理。
+- 不单独新增 workflow widget；由工作空间 Agents 右栏展示所有直接子代理。
 - 快捷键（默认 `ctrl+alt+w`）或 `/workflow` 打开居中、有边框的树形覆盖面板；非 TUI 会话退化为文本报告。
 - 树层级为 workflow → phase → subagent → action；多个 run 并列，同名附启动时间。支持方向键和 `hjkl`，Enter 展开或执行，Esc 关闭，无底部按键提示。详情不重复进度和用量。选择与展开状态保留，已结束耗时冻结，内容变化时刷新。
-- 调用按 phase 真正合并，展示状态、label、实时活动、耗时、cached 和展开后的完整错误。Focus 切换到已有 pane，或在保持原沙箱配置的前提下重开原会话，不发新消息；queued/running 调用可 Skip，run 可 Abort/Resume，后三者需要确认。面板不提供 message/stop；用户直接在 pane 交互。`/workflow <runId>` 可打开磁盘旧 run。日志和完整数据保留在 status/journal/output。
+- 调用按 phase 真正合并，展示状态、label、实时活动、耗时、cached 和展开后的完整错误。Focus 打开 Agents 历史，不发新消息；queued/running 调用可 Skip，run 可 Abort/Resume，后三者需要确认。面板不提供 message/stop；用户直接在 Agents 右栏交互。`/workflow <runId>` 可打开磁盘旧 run。日志和完整数据保留在 status/journal/output。
 - transcript 一侧同样是这套语言：工具调用行 `● Workflow(<名字>)`（内联脚本取其 `meta.name`，取不到写 `inline`），结果是 `⎿ 状态 · n agents planned (ctrl+o to expand)`；run 落定消息渲染成 `● <名字> · completed in 2m04s` + `⎿ n agents · n done · tokens · $cost`，`ctrl+o` 展开 run id、脚本路径和脚本返回值。
 
 ## 4. 逐项对照表
@@ -139,7 +139,7 @@ run 落定（completed/failed/aborted）时 `onSettled` 调 `pi.sendMessage({ cu
 | 预算 | 来自用户 “+500k” 指令的共享池；硬上限，超限抛 `WorkflowBudgetExceededError` | `budget.total` 来自 `PI_WORKFLOW_TOKEN_BUDGET`（未设置时为 null）；`spent()`/`remaining()` 是**同步数字**、每次 `agent()` 后刷新；超限让 run 失败 | 本实现没有可共享的按轮预算池；单位是未缓存输入+输出 token，缓存读取单列而不重复计入；同样强制中止 |
 | 取消 / 跳过 | 跳过 → `null`；死掉的 agent → `null`；kill/pause + 恢复提示；用量限额自动暂停等待 | 跳过 → `null`；**失败/死掉的 agent → `null`**（记 failed，面板显示错误，落定消息按名字列出）；参数写错则整 run 失败；abort 停止运行中 agent 并中止 VM；无暂停态 | 失败语义已对齐 CC；本实现无 rate-limit 暂停与 pause 恢复，多出逐 agent 的交互干预 |
 | 通知 | `<task-notification>` XML（task-id/status/summary/recovery/diagnostics/usage 等）+ “Dynamic workflow … completed/failed/was stopped” | `pi.sendMessage` 自定义消息（customType `workflow_result`），纯文本：状态、完成数、tokens、错误、按名字列出没有返回值的调用、run/script/journal 路径与各 agent 的 session 文件、查看/恢复提示；结果 JSON 截断到 4,000 字符并标出 output.json | 传输方式与结构不同；本实现也点名了每个“空结果”的调用，而不是只给计数 |
-| 可观测性 | `/workflows` 进度页、task 进度事件（phase/log/agent 状态）、transcript 目录与 journal；子代理无交互面板 | Subagents 框附 workflow 摘要；`/workflow` 与快捷键打开居中树形面板，按 workflow/phase/call/action 导航，可 Focus/Skip/Abort/Resume，磁盘旧 run 也能打开；交互直接在真实 tmux pane 中进行 | 本实现的可观测性与可操作性更强（正是本插件的取舍：更重、可看可接管） |
+| 可观测性 | `/workflows` 进度页、task 进度事件（phase/log/agent 状态）、transcript 目录与 journal；子代理无交互面板 | 工作空间 Agents 右栏；`/workflow` 与快捷键打开居中树形面板，按 workflow/phase/call/action 导航，可 Focus/Skip/Abort/Resume，磁盘旧 run 也能打开；交互在 Agents 右栏进行 | 本实现的可观测性与可操作性更强（正是本插件的取舍：更重、可看可接管） |
 | 脚本隔离 | 无 fs/Node API；AST 检查禁止 `Date.now()`/`Math.random()`/`new Date()`；在 Claude Code 进程内执行 | QuickJS WASM worker 线程；无 fs/网络/定时器/`require`/`process`；Date 固定为 run 的 `startedAt`，performance 恒为 0；随机数由 `seed` 重放（并发消费顺序可能变化）；30 分钟无进展看门狗、256MB 堆上限 | 隔离更强、可强杀；CC 禁止这些 API；pi 冻结时钟并重放随机序列，避免将宿主时间带入恢复 |
 
 ## 5. 已知差异与后续工作

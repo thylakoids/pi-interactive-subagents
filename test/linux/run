@@ -28,9 +28,7 @@
 #
 # Usage:
 #   test/linux/run                       # build if needed, run every suite
-#   test/linux/run --suite unit          # unit | mutations | terminal | live | native | all
-#   test/linux/run --rebuild --model provider/model
-#   PI_SECRET_DIR=/path/to/agent-config test/linux/run --suite live
+#   test/linux/run --suite unit          # unit | mutations | rpc | all
 set -Eeuo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -38,8 +36,6 @@ IMAGE=${PI_LINUX_IMAGE:-pi-linux-e2e:local}
 PLATFORM=${PI_LINUX_PLATFORM:-}
 PI_CLI_VERSION=${PI_CLI_VERSION:-latest}
 SUITE=all
-MODEL=${PI_TEST_MODEL:-}
-SECRET_DIR=${PI_SECRET_DIR:-}
 LOG_DIR=${PI_LINUX_LOG_DIR:-}
 SUITE_TIMEOUT=${PI_LINUX_SUITE_TIMEOUT:-3600}
 REBUILD=0
@@ -53,10 +49,6 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --suite)         SUITE=${2:-}; shift 2 ;;
     --suite=*)       SUITE=${1#*=}; shift ;;
-    --model)         MODEL=${2:-}; shift 2 ;;
-    --model=*)       MODEL=${1#*=}; shift ;;
-    --secret-dir)    SECRET_DIR=${2:-}; shift 2 ;;
-    --secret-dir=*)  SECRET_DIR=${1#*=}; shift ;;
     --log-dir)       LOG_DIR=${2:-}; shift 2 ;;
     --log-dir=*)     LOG_DIR=${1#*=}; shift ;;
     --image)         IMAGE=${2:-}; shift 2 ;;
@@ -71,8 +63,8 @@ while [ $# -gt 0 ]; do
 done
 
 case "$SUITE" in
-  all|unit|mutations|terminal|live|native) ;;
-  *) die "unknown suite: $SUITE (expected all|unit|mutations|terminal|live|native)" ;;
+  all|unit|mutations|rpc) ;;
+  *) die "unknown suite: $SUITE (expected all|unit|mutations|rpc)" ;;
 esac
 
 command -v docker >/dev/null 2>&1 || die "the docker CLI is not installed"
@@ -97,19 +89,6 @@ else
   fi
 fi
 log "platform: $PLATFORM (native; docker server architecture $server_arch)"
-
-case "$SUITE" in
-  live|terminal|all)
-    [ -n "$MODEL" ] || die "set PI_TEST_MODEL or pass --model for suite '$SUITE'"
-    ;;
-esac
-
-if [ -n "$SECRET_DIR" ]; then
-  [ -d "$SECRET_DIR" ] || die "secret directory not found: $SECRET_DIR"
-  log "credentials: mounting $SECRET_DIR read-only at /run/pi-secret (contents are never read by this script)"
-else
-  log "credentials: none mounted; set PI_SECRET_DIR or --secret-dir for suites that call models"
-fi
 
 [ -n "$LOG_DIR" ] || LOG_DIR="${TMPDIR:-/tmp}/pi-linux-e2e-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$LOG_DIR"
@@ -168,22 +147,6 @@ if [ "$container_arch" != "$server_arch" ]; then
   die "the container runs $container_arch while the docker server is $server_arch: that is emulation, not acceptance evidence"
 fi
 
-# The only skips allowed in a terminal run: the five Pi and two native billed
-# suites, which run separately with explicit opt-ins. Anything else - the read-only sandbox
-# suite, lifecycle, surface, the UI tree - must really run.
-ALLOWED_TERMINAL_SKIPS="$LOG_DIR/allowed-terminal-skips.txt"
-cat > "$ALLOWED_TERMINAL_SKIPS" <<'EOF'
-REAL claude native TUI lifecycle
-REAL codex native TUI lifecycle
-real workflow survives reload, records child crash, and drains parent shutdown
-real parent answers workflow questions, worker delegates, and waiting workflow can Abort
-real models execute old templates, advance pipeline independently and recover after Abort
-real Pi preserves multiline steering and completes queued followUp before automatic exit
-cancels a launch before its child starts and runs a read-only step under the sandbox
-billed workflows prove cache, schema, worktree, nested limits and stall recovery
-EOF
-sort -o "$ALLOWED_TERMINAL_SKIPS" "$ALLOWED_TERMINAL_SKIPS"
-
 skips_in() {
   grep -E '^ *ok [0-9]+ - .* # SKIP' "$1" 2>/dev/null \
     | sed -E 's/^ *ok [0-9]+ - (.*) # SKIP.*$/\1/' \
@@ -212,12 +175,8 @@ run_suite() {
   args+=( -e PI_REQUIRE_READONLY_SANDBOX=1 -e PI_OFFLINE=1 -e TERM=xterm-256color )
   args+=( -e "PI_LINUX_SUITE=$name" -e "PI_LINUX_SUITE_TIMEOUT=$SUITE_TIMEOUT" -e TMPDIR=/evidence/tmp )
   args+=( -e "PI_LINUX_EXPECT_ARCH=$server_arch" )
-  if [ -n "$MODEL" ]; then args+=( -e "PI_TEST_MODEL=$MODEL" ); fi
-  if [ "$name" = live ]; then args+=( -e PI_WORKFLOW_LIVE=1 -e PI_WORKFLOW_REVIEW_LIVE=1 ); fi
-  if [ "$name" = native ]; then args+=( -e PI_NATIVE_CLI_LIVE=1 -e PI_NATIVE_CLI_TRUST_TEST_DIR=1 ); fi
   args+=( -v "$REPO_ROOT:/src:ro" -v "$suite_dir:/evidence" )
   args+=( -v "$suite_dir/sessions:/home/node/.pi/agent/sessions" )
-  if [ -n "$SECRET_DIR" ]; then args+=( -v "$SECRET_DIR:/run/pi-secret:ro" ); fi
   args+=( -e "PI_LINUX_COMMAND=$command" "$IMAGE" )
 
   set +e
@@ -232,7 +191,7 @@ run_suite() {
   fi
 
   case "$name" in
-    unit|terminal|live|native)
+    unit|rpc)
       if ! grep -q '^# tests ' "$suite_log" 2>/dev/null; then
         fail_suite "$name: no TAP summary in $suite_log"
         return 0
@@ -247,24 +206,10 @@ run_suite() {
   esac
 
   case "$name" in
-    unit)
+    unit|rpc)
       skipped=$(skips_in "$suite_log")
       if [ -n "$skipped" ]; then
         fail_suite "unit: forbidden skips (the sandbox suites must run on Linux):"
-        printf '%s\n' "$skipped" | sed 's/^/  - /'
-      fi
-      ;;
-    terminal)
-      skips_in "$suite_log" > "$suite_dir/terminal-skips.txt"
-      if ! diff -u "$ALLOWED_TERMINAL_SKIPS" "$suite_dir/terminal-skips.txt" > "$suite_dir/terminal-skips.diff"; then
-        fail_suite "terminal: unexpected skips (only the seven live suites may skip):"
-        sed -n '3,40p' "$suite_dir/terminal-skips.diff" | sed 's/^/  /'
-      fi
-      ;;
-    live|native)
-      skipped=$(skips_in "$suite_log")
-      if [ -n "$skipped" ]; then
-        fail_suite "$name: the billed suites skipped instead of running:"
         printf '%s\n' "$skipped" | sed 's/^/  - /'
       fi
       ;;
@@ -272,23 +217,21 @@ run_suite() {
 }
 
 wanted() { [ "$SUITE" = all ] || [ "$SUITE" = "$1" ]; }
-[ "$SUITE" != native ] || run_suite native 'node --test --test-concurrency=1 test/integration/native-cli-live.test.ts'
 
 if wanted unit;      then run_suite unit      "npm test"; fi
 if wanted mutations; then run_suite mutations "node test/mutations/workflow.mjs"; fi
-if wanted terminal;  then run_suite terminal  "npm run test:package-install && npm run test:integration"; fi
-if wanted live;      then run_suite live      "node --test --test-concurrency=1 test/integration/workflow-*live.test.ts"; fi
+if wanted rpc;  then run_suite rpc  "npm run test:integration"; fi
 
 {
   echo "suite       exit  log"
-  for name in unit mutations terminal live native; do
+  for name in unit mutations rpc; do
     if [ -f "$LOG_DIR/$name/exit" ]; then
       printf '%-11s %-5s %s\n' "$name" "$(cat "$LOG_DIR/$name/exit")" "$LOG_DIR/$name/logs/suite.log"
     fi
   done
   echo
   echo "image: $image_id"
-  echo "pi: $resolved_pi (requested $PI_CLI_VERSION) | platform: $PLATFORM | model: ${MODEL:-none}"
+  echo "pi: $resolved_pi (requested $PI_CLI_VERSION) | platform: $PLATFORM"
   echo "kernel: $container_uname | node arch: $container_arch | docker server arch: $server_arch"
   echo "evidence: $LOG_DIR/<suite>/{tmp,sessions,logs}"
 } | tee "$LOG_DIR/summary.txt"

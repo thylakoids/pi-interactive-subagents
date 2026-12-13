@@ -26,7 +26,7 @@ export const meta = {
 
 Inputs come from `args` (JSON). The sandbox has no file/network access or timers. Pass paths, task scope, acceptance criteria and source constraints to agents, which perform I/O. Date.now() and parameterless new Date() are frozen at the persisted run start; performance.now() is always zero, not elapsed time. Math.random() replays a seeded sequence, but concurrent branches may consume it in different orders: never derive call keys from shared randomness. Pass business timestamps explicitly in args. Replay depends on reproducible call content. Every prompt must include enough context to work independently; agents cannot read the parent conversation.
 
-`agent(prompt, opts)` returns final text, or a validated object when `schema` is supplied. Options: `label`, `phase`, `schema`, `agent`/`agentType`, `model`, `effort`, `readOnly` (boolean). Do not encode provider assumptions in templates. Use an available ordinary agent definition with the tools it needs. `cli:` definitions cannot supply pi's `structured_output`; do not pair them with schemas.
+`agent(prompt, opts)` returns final text, or a validated object when `schema` is supplied. Options: `label`, `phase`, `schema`, `agent`/`agentType`, `model`, `effort`, `readOnly` (boolean). Do not encode provider assumptions in templates. Use an available ordinary agent definition with the tools it needs. Only Pi worker definitions are available.
 
 For evidence-only plan/review/verify steps, set `readOnly:true`. The runtime removes write/edit/bash, custom extensions and delegation for that invocation only; ordinary workers keep their capabilities. Run local checks with `verify_command`, not bash: the OS sandbox permits writes only in private scratch and denies network/IPC. Unsupported platforms refuse command execution. Focus and message-based resume retain the restriction; a restricted call cannot reuse a writable call's result.
 
@@ -96,9 +96,9 @@ Parallel agents share the current directory. Separate write ownership by file or
 
 ## Running and observing
 
-Use `workflow({action:'start', name:'<template>', args:{...}})` for a bundled/saved script, or `script` for adapted source. Lookup order: project `.pi/workflows`, global workflows, bundled examples. Explicit paths are also accepted. `list` and `guide` are readonly, work without tmux or a persistent session, and never launch agents.
+Use `workflow({action:'start', name:'<template>', args:{...}})` for a bundled/saved script, or `script` for adapted source. Lookup order: project `.pi/workflows`, global workflows, bundled examples. Explicit paths are also accepted. `list` and `guide` are readonly, work without a persistent session, and never launch agents.
 
-Start returns immediately; wait for the completion notification instead of polling. The main Subagents widget shows progress and usage. `/workflow` or Ctrl+Alt+W opens/toggles the tree; Focus opens original agent sessions, including completed sessions. Skip returns null to the script. Abort stops the run; Resume replays completed results and retries the rest. Read `output.json`/journal for full results if the completion message is truncated.
+Start returns immediately; wait for the completion notification instead of polling. The Agents sidebar shows running workers. `/workflow` or Ctrl+Alt+W opens/toggles the tree; Focus selects a worker in Agents. Completed steps are read-only. Skip returns null to the script. Abort stops the run; Resume replays completed results and retries the rest. Read `output.json`/journal for full results if the completion message is truncated.
 
 
 ## Explicit retries and bounded attempts

@@ -119,21 +119,3 @@ it('a session without a model never inherits a previous session model', () => {
   assert.equal(__test__.resolveAgentModel(), undefined);
   assert.equal(__test__.resolveAgentModel('call/override'), 'call/override');
 });
-
-it('native CLI defaults never receive an incompatible Pi provider model', () => {
-  parent();
-  assert.equal(__test__.resolveAgentModel(undefined, undefined, false), undefined);
-  assert.equal(__test__.resolveAgentModel(undefined, 'native-model', false), 'native-model');
-  assert.equal(__test__.resolveAgentModel('native-call', 'native-model', false), 'native-call');
-});
-
-it('user-defined native CLI profiles leave model selection to native configuration', t => {
-  for (const cli of ['codex', 'claude']) {
-    const file = join(dir, 'config', 'agents', `${cli}-cli.md`);
-    t.after(() => rmSync(file, { force: true }));
-    writeFileSync(file, `---\nname: ${cli}-cli\ncli: ${cli}\n---\nComplete the assigned task.\n`);
-    const definition = __test__.loadAgentDefaults(`${cli}-cli`)!;
-    assert.equal(definition.cli, cli);
-    assert.equal(definition.model, undefined);
-  }
-});

@@ -30,7 +30,6 @@ function wiringUsage(stats: Record<string, number>) {
     sessionDefaults: () => ({}),
     discoverAgents: () => ["worker"],
     isAgentAllowed: () => true,
-    agentKind: () => "pi",
     focus: () => ({ ok: true }),
     resolveRunning: () => ({ error: "not running" }),
     steer: async () => ({ ok: true }),

@@ -15,9 +15,9 @@ function surfaceFixture() {
     sessionSnapshot: () => ({ sessionFile: '/parent.jsonl', sessionId: 'review', sessionDir: '/tmp/review' }),
     getArtifactDir: () => '/tmp/review-artifacts', cwd: () => '/tmp',
     readNameRegistry: () => names,
-    registerName(_dir: string, name: string, value: { sessionFile: string }) { names[name] = value; },
-    closeSurface: (pane: string) => closed.push(pane), startWidgetRefresh() {},
+    stop: (child: any) => closed.push(child.id),
     async launch(params: { name: string }) {
+      names[params.name] = { sessionFile: '/absent-child.jsonl' };
       return { id: params.name, name: params.name, sessionFile: '/absent-child.jsonl', surface: 'owned-test-surface' };
     },
     async watch() { return { exitCode: 0, summary: 'done', elapsed: 0 }; },
@@ -65,7 +65,7 @@ it('reserves a workflow launch before await so manual and concurrent launches ca
   assert.deepEqual(closed, [], 'a failed pending launch cannot close another surface');
 });
 
-for (const fault of ['registry', 'watcher']) {
+for (const fault of ['watcher']) {
   it('closes its owned child if ' + fault + ' setup fails after launch', async t => {
     const { surface, closed } = surfaceFixture();
     const scratch = createVerifyScratch();
@@ -77,12 +77,11 @@ for (const fault of ['registry', 'watcher']) {
       surface.runningSubagents.set(running.id, running);
       return running;
     };
-    if (fault === 'registry') surface.registerName = () => { throw new Error('EACCES registry'); };
-    else surface.watch = () => { throw new Error('watcher failed'); };
+    surface.watch = () => { throw new Error('watcher failed'); };
     const name = 'review-' + fault + '-reservation';
     await assert.rejects(createWorkflowSubagentService(surface).spawn({ agentType: 'worker', name, task: 'test' }), /EACCES|watcher failed/);
     assert.equal(surface.reservedNames.has(name), false);
-    assert.deepEqual(closed, ['owned-test-surface']);
+    assert.deepEqual(closed, [name]);
     assert.equal(surface.runningSubagents.size, 0, 'failed setup must not leave an unwatched running entry');
     assert.equal(existsSync(scratch), false, 'failed setup must release its private verification scratch');
   });

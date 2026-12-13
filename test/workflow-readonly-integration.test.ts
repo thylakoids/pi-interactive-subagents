@@ -39,15 +39,11 @@ it('readOnly reaches the service and cannot reuse a writable cached result', asy
   assert.equal(unrestricted.result, 'writable');
 });
 
-it('malformed readOnly and external CLI readOnly calls fail before launching', async t => {
+it('malformed readOnly calls fail before launching', async t => {
   const f = fixture(t, () => ({ text: 'must not launch' }));
   const bad = await (await f.manager.start({ source: script("return await agent('x',{readOnly:'yes'});"), args: {} })).execute();
   assert.equal(bad.status, 'failed');
   assert.match(bad.error!, /readOnly must be a boolean/);
-  f.service.agentKind = () => 'cli';
-  const cli = await (await f.manager.start({ source: script("return await agent('x',{readOnly:true});"), args: {}, reuse: 'none' })).execute();
-  assert.equal(cli.status, 'failed');
-  assert.match(cli.error!, /requires a Pi agent/);
   assert.equal(f.calls.length, 0);
 });
 
@@ -78,14 +74,14 @@ it('saved readonly loadouts retain enforcement and get fresh scratch on Focus/Re
     // leave a newly allocated root behind when the first assertion fails.
     t.after(() => __test__.cleanupVerifyScratch(ownedScratch));
     const tools = parts[parts.indexOf('--tools') + 1];
-    assert.equal(tools, "'read,verify_command,ask_question,codemode'");
+    assert.equal(tools, "read,verify_command,ask_question,codemode");
     assert.ok(parts.includes('builtin:codemode'));
     assert.doesNotMatch(tools, /write|edit|bash|subagent|\*/);
     assert.ok(parts.includes('--no-extensions'));
     assert.ok(parts.some(part => part.includes('workflow/readonly.ts')));
-    const scratch = parts.find(part => part.startsWith('PI_SUBAGENT_VERIFY_SCRATCH='))!;
-    scratches.push(scratch);
-    const path = scratch.slice(scratch.indexOf('=') + 1).replace(/^'|'$/g, '');
+    assert.ok(ownedScratch);
+    scratches.push(ownedScratch);
+    const path = ownedScratch;
     t.after(() => __test__.cleanupVerifyScratch(path));
     assert.equal(existsSync(path), true);
     __test__.cleanupVerifyScratch(path);

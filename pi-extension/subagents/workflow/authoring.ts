@@ -43,7 +43,7 @@ const results = await pipeline(args.items,
 return results`;
 
 export function buildWorkflowDescription(size: WorkflowSize = "medium"): string {
-  return `Run a JavaScript workflow that orchestrates real subagent sessions in tmux. Start returns a run id immediately; completion notifies the parent. Do not poll. The user can watch or interact via /workflow and the agents' panes.
+  return `Run a JavaScript workflow that orchestrates independent Pi RPC workers. Start returns a run id immediately; completion notifies the parent. Do not poll. The user can watch or interact via /workflow and /subagent.
 
 OPT-IN
 Start only when the user requested a workflow, orchestration or fan-out, or an applicable skill/command explicitly calls for it. Mere benefit from parallelism is not opt-in. Loading this guide or inspecting templates does not authorize starting agents. A single task or a handful of agents you will manage yourself belongs in subagent.
