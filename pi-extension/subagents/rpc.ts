@@ -1,6 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { resolve } from 'node:path';
 
+export const MODEL_EFFORT_SUFFIX = /:(off|minimal|low|medium|high|xhigh|max)$/;
+
 export interface Question {
   id: string;
   method: 'select' | 'input' | 'confirm' | 'editor';
@@ -45,7 +47,7 @@ export function visible(message: any): Line[] {
   return lines;
 }
 
-type Pending = { type: string; resolve(data: any): void; reject(err: Error): void; timer: NodeJS.Timeout };
+type Pending = { type: string; resolve(data: any): void; reject(err: Error): void; timer?: NodeJS.Timeout };
 
 /** One owned process per launch. Only close resolves completion, never a command acknowledgement. */
 export class RpcWorker {
@@ -87,10 +89,17 @@ export class RpcWorker {
     child.stdin.on('error', e => this.fail(e.message));
     child.stdout.on('error', e => this.fail(e.message));
     child.stdout.on('end', () => { if (!this.closing) this.fail('Pi RPC ended before settlement'); });
+    // Descendants may keep the pipes open after Pi exits. Start the same
+    // bounded cleanup as EOF, but still wait for close before delivery.
+    const exitFailure = (code: number | null, signal: NodeJS.Signals | null) =>
+      'Pi RPC exited without a clean settlement (' + (signal ?? code) + ')';
+    child.once('exit', (code, signal) => {
+      if (!this.closing) this.fail(exitFailure(code, signal));
+    });
     child.once('close', (code, signal) => {
       clearTimeout(this.timer);
       this.rejectPending();
-      const failure = 'Pi RPC exited without a clean settlement (' + (signal ?? code) + ')';
+      const failure = exitFailure(code, signal);
       this.resolve(this.closing && (this.closing.error || code === 0) ? this.closing : { summary: failure, error: failure });
     });
   }
@@ -110,11 +119,17 @@ export class RpcWorker {
     return write;
   }
 
+  // Pi can request input during startup or prompt preflight, before it
+  // acknowledges the command. Only the dialog's own timeout applies then.
+  private deadline(type: string) {
+    if (this.dialogs.size) return;
+    return setTimeout(() => this.fail('Pi RPC timed out: ' + type), 90000);
+  }
+
   private command(type: string, fields = {}) {
     const id = String(++this.serial);
     return new Promise<any>((resolve, reject) => {
-      const timer = setTimeout(() => this.fail('Pi RPC timed out: ' + type), 90000);
-      this.pending.set(id, { type, resolve, reject, timer });
+      this.pending.set(id, { type, resolve, reject, timer: this.deadline(type) });
       void this.write({ type, id, ...fields });
     });
   }
@@ -127,7 +142,7 @@ export class RpcWorker {
     if (this.closing) throw new Error('Launch cancelled');
     if (state.model?.id) {
       const actual = [state.model.provider, state.model.id].filter(Boolean).join('/');
-      const expected = this.row.model?.replace(/:(off|minimal|low|medium|high|xhigh|max)$/, '');
+      const expected = this.row.model?.replace(MODEL_EFFORT_SUFFIX, '');
       if (expected?.includes('/') && expected !== actual && expected !== state.model.id) {
         throw new Error('Pi resolved ' + expected + ' to a different model: ' + actual);
       }
@@ -242,6 +257,12 @@ export class RpcWorker {
 
   private refresh(detail?: string) {
     if (this.closing) return;
+    if (Boolean(this.row.question) !== Boolean(this.dialogs.size)) {
+      for (const p of this.pending.values()) {
+        clearTimeout(p.timer);
+        p.timer = this.deadline(p.type);
+      }
+    }
     this.row.question = this.dialogs.values().next().value?.question;
     const wait = this.row.question ? 'Waiting for user' : this.awaiting ? 'Waiting for parent' : this.children && this.settled ? 'Waiting for children' : undefined;
     this.row.state = wait ? 'waiting' : 'running';

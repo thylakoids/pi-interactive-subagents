@@ -1,7 +1,7 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { keyHint } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
-import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { Box, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -32,7 +32,7 @@ import {
   type SessionStats,
   type SubagentLoadout,
 } from "./session.ts";
-import { RpcWorker, visible, type Row, type Line, type Outcome } from './rpc.ts';
+import { MODEL_EFFORT_SUFFIX, RpcWorker, visible, type Row, type Line, type Outcome } from './rpc.ts';
 import { workflowExecution } from './workflow/execution.ts';
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -205,12 +205,8 @@ function getToolExtensionPath(tool: string): string | undefined {
  * set of agents it may itself spawn via PI_SUBAGENT_ALLOWED. `null` means no
  * restriction (top-level session, or an unrestricted child).
  */
-const SUBAGENT_ALLOWLIST: Set<string> | null = (() => {
-  const raw = process.env.PI_SUBAGENT_ALLOWED;
-  if (!raw) return null;
-  const list = raw.split(",").map((s) => s.trim()).filter(Boolean);
-  return list.length > 0 ? new Set(list) : null;
-})();
+const allowedAgents = parseCommaList(process.env.PI_SUBAGENT_ALLOWED);
+const SUBAGENT_ALLOWLIST = allowedAgents ? new Set(allowedAgents) : null;
 
 function getBundledAgentsDir(): string {
   return join(SUBAGENTS_DIR, "../../agents");
@@ -476,9 +472,6 @@ function resolveAgentModel(callModel?: string, definitionModel?: string, inherit
   return callModel ?? definitionModel ?? (inheritParent ? sessionDefaults.model : undefined);
 }
 
-/** `provider/model:level` — the `:level` suffix pi accepts on a model id. */
-const MODEL_EFFORT_SUFFIX = /:(off|minimal|low|medium|high|xhigh|max)$/;
-
 /** Record the session's resolved model/thinking for children that inherit. */
 function captureSessionDefaults(pi: ExtensionAPI, model?: { provider?: string; id: string }): void {
   sessionDefaults.model = model?.id
@@ -501,7 +494,7 @@ let workflowViews: () => WorkflowRunView[] = () => [];
  */
 function withExtraTool(extraExtensions: string[] | undefined, allowlist: string | null): string | null {
   if (!allowlist || !extraExtensions?.length) return allowlist;
-  const allow = new Set(allowlist.split(",").map((tool) => tool.trim()).filter(Boolean));
+  const allow = new Set(parseCommaList(allowlist));
   allow.add("structured_output");
   return [...allow].join(",");
 }
@@ -510,16 +503,13 @@ function buildSubagentToolAllowlist(
   effectiveTools?: string,
   opts?: { grantSpawning?: boolean },
 ): string | null {
-  const requested = (effectiveTools ?? "")
-    .split(",")
-    .map((tool) => tool.trim())
-    .filter(Boolean);
+  const requested = parseCommaList(effectiveTools);
 
   const grantSpawning = opts?.grantSpawning ?? false;
 
   // Tool inheritance and delegation grants are independent. Omitted tools
   // keep normal Pi discovery even when the agent may spawn named children.
-  if (requested.length === 0) return null;
+  if (!requested) return null;
 
   const allow = new Set(requested);
   if (grantSpawning) {
@@ -581,7 +571,7 @@ function applySandboxToParts(
   // Pi discovery, including configured extensions and MCP servers.
   if (loadout.toolAllowlist) {
     parts.push("--no-extensions", "--no-mcp");
-    const tools = new Set(loadout.toolAllowlist.split(",").map(tool => tool.trim()).filter(Boolean));
+    const tools = new Set(parseCommaList(loadout.toolAllowlist));
     tools.add("codemode");
     parts.push("--tools", [...tools].join(","));
 
@@ -723,7 +713,9 @@ async function history(id: string): Promise<Line[]> {
     return [...prior.map(line => ({ ...line })), ...live.rpc.history()];
   }
   const historyLines = await readMessages(saved.sessionFile);
-  if (row.state === 'failed' && row.detail && historyLines.at(-1)?.text !== row.detail) historyLines.push({ kind: 'error', text: row.detail });
+  if ((row.state === 'failed' || row.state === 'interrupted') && row.detail && historyLines.at(-1)?.text !== row.detail) {
+    historyLines.push({ kind: 'error', text: row.detail });
+  }
   return historyLines;
 }
 
@@ -815,6 +807,9 @@ function start(file: string, dir: string, name: string, task: string, prompt: st
   const running = { id, name, row, rpc, ready, priorBytes, completion, sessionFile: file, sessionId, startTime: row.startedAt, verifyScratchDir };
   rows.set(name, row);
   runningSubagents.set(id, running);
+  // The live launch now owns the name. Don't count its reservation again
+  // when notifying subscribers about the first row.
+  reservedNames.delete(name);
   if (!options.workflow) {
     pendingDelivery++;
     void completion.then(result => {
@@ -825,6 +820,18 @@ function start(file: string, dir: string, name: string, task: string, prompt: st
   }
   changed();
   return running;
+}
+
+// Both /subagent and the tool reserve a persistent name before the first await.
+async function launchNamed(params: Static<typeof SubagentParams>, ctx: LaunchContext, signal?: AbortSignal) {
+  const explicit = params.name?.trim();
+  const dir = getArtifactDir(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId());
+  const name = reserveRunningName(explicit || params.agent, new Set(Object.keys(readNameRegistry(dir))), Boolean(explicit));
+  try {
+    return await launchSubagent({ ...params, name }, ctx, { signal });
+  } finally {
+    if (reservedNames.delete(name)) changed();
+  }
 }
 
 async function launchSubagent(params: Static<typeof SubagentParams> & { name: string }, ctx: LaunchContext, options: LaunchOptions = {}) {
@@ -918,6 +925,18 @@ export const __test__ = { reservedNames, runningSubagents, reserveRunningName, u
   resolveAgentModel, applySandboxToParts, cleanupVerifyScratch, getToolExtensionPath, buildSubagentToolAllowlist,
   discoverAgentDefinitions, resolveRunningByName, formatTokens, formatContextUsage, formatUsageSegments, contextWindowFor, resolveResultPresentation, childEnvironment };
 
+function renderDispatch(result: { details?: unknown; content: { type: string; text?: string }[] }, theme: Theme, verb: "started" | "resumed") {
+  const details = result.details as { name?: string; status?: string } | undefined;
+  const queued = details?.status === "steered" || details?.status === "queued";
+  if (!queued && details?.status !== "started") {
+    const first = result.content[0];
+    return new Text(theme.fg("dim", first?.type === "text" ? first.text ?? "" : ""), 0, 0);
+  }
+  const icon = queued ? theme.fg("success", "✓") : theme.fg("accent", "⟳");
+  const name = theme.fg("toolTitle", theme.bold(details.name ?? "subagent"));
+  return new Text(icon + " " + name + theme.fg("dim", " — " + (queued ? "message queued" : verb)), 0, 0);
+}
+
 export default function subagentsExtension(pi: ExtensionAPI) {
   const nested = process.env.PI_SUBAGENT_RPC === '1';
   if (nested && !SUBAGENT_ALLOWLIST) return;
@@ -968,108 +987,39 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       }
     });
   }
+  const launchDescription =
+    "Launch an independent Pi worker. " +
+    "This is a fire-and-forget async tool: the call returns immediately with only an acknowledgement. " +
+    "When the sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up and starts a new turn — you do not need to do anything to receive it. " +
+    "DO NOT write polling loops, sleep/wait commands, tail/watch scripts, or repeatedly read session/log files to detect completion. Use subagent_inspect once only to reconcile uncertain delivery or a saved reference; normal results arrive automatically. " +
+    "DO NOT fabricate, assume, or summarize results after calling this tool. " +
+    "After spawning, either end your turn immediately, or work on other independent tasks (including spawning more subagents in parallel). The harness will wake you with the result when it is ready.";
   pi.registerTool({
       name: "subagent",
       label: "Subagent",
-      description:
-        "Launch an independent Pi worker. " +
-        "This is a fire-and-forget async tool: the call returns immediately with only an acknowledgement. " +
-        "When the sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up and starts a new turn — you do not need to do anything to receive it. " +
-        "DO NOT write polling loops, sleep/wait commands, tail/watch scripts, or repeatedly read session/log files to detect completion. Use subagent_inspect once only to reconcile uncertain delivery or a saved reference; normal results arrive automatically. " +
-        "DO NOT fabricate, assume, or summarize results after calling this tool. " +
-        "After spawning, either end your turn immediately, or work on other independent tasks (including spawning more subagents in parallel). The harness will wake you with the result when it is ready.",
-      promptSnippet:
-        "Launch an independent Pi worker. " +
-        "This is a fire-and-forget async tool: the call returns immediately with only an acknowledgement. " +
-        "When the sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up and starts a new turn — you do not need to do anything to receive it. " +
-        "DO NOT write polling loops, sleep/wait commands, tail/watch scripts, or repeatedly read session/log files to detect completion. Use subagent_inspect once only to reconcile uncertain delivery or a saved reference; normal results arrive automatically. " +
-        "DO NOT fabricate, assume, or summarize results after calling this tool. " +
-        "After spawning, either end your turn immediately, or work on other independent tasks (including spawning more subagents in parallel). The harness will wake you with the result when it is ready.",
+      description: launchDescription,
+      promptSnippet: launchDescription,
       parameters: SubagentParams,
 
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        // Prevent self-spawning (e.g. planner spawning another planner)
+        const reject = (error: string, text: string) => ({ content: [{ type: "text" as const, text }], details: { error } });
         const currentAgent = nested && process.env.PI_SUBAGENT_AGENT;
-        if (params.agent && currentAgent && params.agent === currentAgent) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: `You are the ${currentAgent} agent — do not start another ${currentAgent}. You were spawned to do this work yourself. Complete the task directly.`,
-              },
-            ],
-            details: { error: "self-spawn blocked" },
-          };
+        if (currentAgent && params.agent === currentAgent) {
+          return reject("self-spawn blocked", `You are the ${currentAgent} agent — do not start another ${currentAgent}. You were spawned to do this work yourself. Complete the task directly.`);
         }
-        const permittedAgents = SUBAGENT_ALLOWLIST
-          ? [...SUBAGENT_ALLOWLIST]
-          : discoverAgentDefinitions().map((a) => a.name);
-        const permittedSet = new Set(permittedAgents);
-        const permittedList = permittedAgents.join(", ") || "(none)";
-
-        if (!params.agent) {
-          return {
-            content: [
-              {
-                type: "text",
-                text:
-                  `You must specify which agent to spawn via the "agent" field. ` +
-                  `Available agents: ${permittedList}.`,
-              },
-            ],
-            details: { error: "agent required" },
-          };
-        } else if (!permittedSet.has(params.agent)) {
-          return {
-            content: [
-              {
-                type: "text",
-                text:
-                  `You may not spawn the "${params.agent}" agent — it is not ` +
-                  `${SUBAGENT_ALLOWLIST ? "in your allowlist" : "a known agent"}. ` +
-                  `Available agents: ${permittedList}.`,
-              },
-            ],
-            details: {
-              error: SUBAGENT_ALLOWLIST ? "agent not in allowlist" : "unknown agent",
-            },
-          };
+        const permitted = SUBAGENT_ALLOWLIST ? [...SUBAGENT_ALLOWLIST] : discoverAgentDefinitions().map(a => a.name);
+        const available = "Available agents: " + (permitted.join(", ") || "(none)") + ".";
+        if (!params.agent) return reject("agent required", 'You must specify which agent to spawn via the "agent" field. ' + available);
+        if (!permitted.includes(params.agent)) {
+          const reason = SUBAGENT_ALLOWLIST ? "in your allowlist" : "a known agent";
+          return reject(SUBAGENT_ALLOWLIST ? "agent not in allowlist" : "unknown agent",
+            `You may not spawn the "${params.agent}" agent — it is not ${reason}. ${available}`);
         }
         if (!ctx.sessionManager.getSessionFile()) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: "Error: no session file. Start pi with a persistent session to use subagents.",
-              },
-            ],
-            details: { error: "no session file" },
-          };
+          return reject("no session file", "Error: no session file. Start pi with a persistent session to use subagents.");
         }
 
-        // This spawner session's artifact dir hosts its persistent name
-        // registry (artifacts/<parentSessionId>/subagent-registry.json).
-        const parentArtifactDir = getArtifactDir(
-          ctx.sessionManager.getSessionDir(),
-          ctx.sessionManager.getSessionId(),
-        );
-
-        // Default the label to the agent name when omitted,
-        // disambiguating against running subagents, in-flight reservations, and
-        // every name already in the registry — so names stay unique across the
-        // whole session, running or finished. Reserve the chosen name
-        // synchronously (before any await) so parallel spawns don't collide.
-        const registryNames = new Set(Object.keys(readNameRegistry(parentArtifactDir)));
-        const explicitName = params.name?.trim();
-        const reservedName = reserveRunningName(explicitName || params.agent, registryNames, Boolean(explicitName));
-        params.name = reservedName;
-
-        let running;
-        try {
-          running = await launchSubagent({ ...params, name: reservedName }, ctx, { signal });
-        } finally {
-          if (reservedName) reservedNames.delete(reservedName);
-        }
+        const running = await launchNamed(params, ctx, signal);
 
         // Return immediately
         return {
@@ -1077,7 +1027,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             {
               type: "text",
               text:
-                `Sub-agent "${params.name}" launched and is now running in the background. ` +
+                `Sub-agent "${running.name}" launched and is now running in the background. ` +
                 `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
                 `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
                 `Until then, move on to other work or tell the user you're waiting.`,
@@ -1085,7 +1035,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           ],
           details: {
             id: running.id,
-            name: params.name,
+            name: running.name,
             task: params.task,
             agent: params.agent,
             sessionFile: running.sessionFile,
@@ -1119,12 +1069,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // LLM generates tool arguments, so args.task grows token by token.
         // We keep it compact here — Ctrl+O on renderResult expands the full content.
         if (task) {
-          const firstLine = task.split("\n").find((l: string) => l.trim()) ?? "";
+          const lines = task.split("\n");
+          const firstLine = lines.find(l => l.trim()) ?? "";
           const preview = firstLine.length > 100 ? firstLine.slice(0, 100) + "…" : firstLine;
           if (preview) {
             text += "\n" + theme.fg("toolOutput", preview);
           }
-          const totalLines = task.split("\n").length;
+          const totalLines = lines.length;
           if (totalLines > 1) {
             text += theme.fg("muted", ` (${totalLines} lines)`);
           }
@@ -1133,41 +1084,19 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         return new Text(text, 0, 0);
       },
 
-      renderResult(result, _opts, theme) {
-        const details = result.details as any;
-        const name = details?.name ?? "(unnamed)";
-
-        // "Started" result — tool returned immediately
-        if (details?.status === "started") {
-          return new Text(
-            theme.fg("accent", "⟳") +
-              " " +
-              theme.fg("toolTitle", theme.bold(name)) +
-              theme.fg("dim", " — started"),
-            0,
-            0,
-          );
-        }
-
-        // Fallback (shouldn't happen)
-        const first = result.content[0];
-        const text = first?.type === "text" ? first.text : "";
-        return new Text(theme.fg("dim", text), 0, 0);
-      },
+      renderResult: (result, _opts, theme) => renderDispatch(result, theme, "started"),
     });
 
   // ── subagents_list tool ──
+  const listDescription =
+    "List all available subagent definitions. " +
+    "Scans project-local .pi/agents/ and global ~/.pi/agent/agents/. " +
+    "Project-local agents override global ones with the same name.";
   pi.registerTool({
       name: "subagents_list",
       label: "List Subagents",
-      description:
-        "List all available subagent definitions. " +
-        "Scans project-local .pi/agents/ and global ~/.pi/agent/agents/. " +
-        "Project-local agents override global ones with the same name.",
-      promptSnippet:
-        "List all available subagent definitions. " +
-        "Scans project-local .pi/agents/ and global ~/.pi/agent/agents/. " +
-        "Project-local agents override global ones with the same name.",
+      description: listDescription,
+      promptSnippet: listDescription,
       parameters: Type.Object({}),
 
       async execute() {
@@ -1234,7 +1163,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       name: Type.String({ description: "Exact persistent subagent name in this parent session." }),
       id: Type.Optional(Type.String({ description: "Expected launch id from inspect; reject if the name now refers to another launch." })),
     }),
-    async execute(_id, params, signal, _update, ctx) {
+    async execute(_id, params, signal) {
       throwIfLaunchCancelled(signal);
       const name = params.name.trim();
       const row = rows.get(name);
@@ -1288,38 +1217,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         );
       },
 
-      renderResult(result, _opts, theme) {
-        const details = result.details as any;
+      renderResult: (result, _opts, theme) => renderDispatch(result, theme, "resumed"),
 
-        if (details?.status === "steered" || details?.status === "queued") {
-          return new Text(
-            theme.fg("success", "✓") +
-              " " +
-              theme.fg("toolTitle", theme.bold(details.name ?? "subagent")) +
-              theme.fg("dim", " — message queued"),
-            0,
-            0,
-          );
-        }
-
-        if (details?.status === "started") {
-          return new Text(
-            theme.fg("accent", "⟳") +
-              " " +
-              theme.fg("toolTitle", theme.bold(details.name ?? "Resume")) +
-              theme.fg("dim", " — resumed"),
-            0,
-            0,
-          );
-        }
-
-        // Fallback / error
-        const first = result.content[0];
-        const text = first?.type === "text" ? first.text : "";
-        return new Text(theme.fg("dim", text), 0, 0);
-      },
-
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      async execute(_toolCallId, params, signal) {
         const requestedName = params.name?.trim();
         throwIfLaunchCancelled(signal);
         const row = rows.get(requestedName);
@@ -1335,12 +1235,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       if (!args.trim()) return pi.events.emit('workspace:agents', {});
       const [agent, task] = args.trim().split(/\s(.*)/s);
       if (!task?.trim()) return ctx.ui.notify('Usage: /subagent worker <task>', 'error');
-      const name = reserveRunningName(agent, new Set(Object.keys(readNameRegistry(artifact()))));
       try {
-        await launchSubagent({ name, agent, task: task.trim() }, ctx);
+        const { name } = await launchNamed({ agent, task: task.trim() }, ctx);
         pi.events.emit('workspace:agents', { name });
       } catch (error: any) { ctx.ui.notify(error.message, 'error'); }
-      finally { reservedNames.delete(name); changed(); }
     },
   });
 

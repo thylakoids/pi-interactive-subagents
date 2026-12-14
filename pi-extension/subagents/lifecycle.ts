@@ -125,9 +125,14 @@ export function inspectNamedSubagent(
   if (execution?.finishedAt !== undefined) {
     snapshot.source = "name registry completion evidence";
     snapshot.evidenceAt = execution.finishedAt;
-    snapshot.state = "finished";
+    // Shutdown and launch cancellation can interrupt RPC directly without
+    // first writing an explicit interrupt request to the registry.
+    snapshot.state = execution.state === "interrupted" ? "interrupted" : "finished";
     snapshot.stale = false;
-    snapshot.reason = "The recorded launch finished at the evidence time; inspection did not resume it.";
+    snapshot.reason = execution.state === "interrupted"
+      ? "The interrupted launch was closed; the session remains available for deliberate resume."
+      : execution.state === "failed" ? "The recorded launch failed. " + (execution.detail ?? "")
+      : "The recorded launch finished at the evidence time; inspection did not resume it.";
     return snapshot;
   }
 

@@ -80,7 +80,11 @@ test('RPC worker streams, steers, settles, resumes and stops without a terminal'
       await once(events, 'change', {signal});
     }
   };
+  const pending: number[] = [];
+  const unsubscribe = feed.subscribe(() => pending.push(feed.snapshot().pending));
   await commands.get('subagent').handler('worker BLOCK', ctx);
+  unsubscribe();
+  assert.equal(pending[0], 1, 'one launch must not count both the reservation and its result');
   const first = row().id;
   await until(async () => (await feed.history(first)).some(l => l.text === 'stream_'));
   await feed.send(first, 'Steer this');
@@ -98,6 +102,9 @@ test('RPC worker streams, steers, settles, resumes and stops without a terminal'
   await feed.interrupt(second);
   await until(() => results.length === 2);
   assert.equal(row().state, 'interrupted');
+  assert.equal(results.at(-1).details.state, 'interrupted');
+  assert.match(results.at(-1).content, /resume: true/);
+  assert.equal((await feed.history(second)).at(-1).text, 'interrupted');
   release();
   await assert.rejects(feed.send(second, 'late'), /resume/);
   await feed.send(second, 'new task', true);
@@ -150,6 +157,8 @@ test('RPC worker streams, steers, settles, resumes and stops without a terminal'
   await feed.send(row().id,'FAILED_REQUEST');
   await until(() => results.length === 8 || row().state === 'failed');
   assert.equal(row().state, 'failed');
+  assert.equal(results.at(-1).details.state, 'failed');
+  assert.equal(feed.snapshot().pending, 0);
   assert.doesNotMatch(results.at(-1).content, /stream_OK/);
   assert.equal(results.length,8);
 });

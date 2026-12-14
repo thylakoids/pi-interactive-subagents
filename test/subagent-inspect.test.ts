@@ -76,6 +76,8 @@ it("saved completion, interrupts and legacy stops remain readable", t => {
   const f = fixture(t);
   for (const [extra, state, evidenceAt, reason] of [
     [{ finishedAt: 180 }, "finished", 180, /did not resume/],
+    [{ finishedAt: 180, rpc: true, state: "interrupted" }, "interrupted", 180, /deliberate resume/],
+    [{ finishedAt: 180, rpc: true, state: "failed", detail: "RPC exited" }, "finished", 180, /failed.*RPC exited/],
     [{ interrupt: { requestedAt: 170 } }, "interrupt_requested", 170, /cleanup is pending/],
     [{ interrupt: { requestedAt: 170, settledAt: 190 } }, "interrupted", 190, /launch was closed/],
     [{ stop: { requestedAt: 170 } }, "interrupt_requested", 170, /not been confirmed/],
